@@ -1,14 +1,15 @@
 From: NE2215 port
-Subject: negroni touch: NE2215 one-transfer TouchComm reads, report layout, touch range, finger tracking
+Subject: negroni touch: NE2215 one-transfer TouchComm reads, report layout, touch range, finger tracking, edge swipes
 
-NE2215 controller: one-transfer message reads, built-in 56-bit-prefix report layout, 1440x3216 range, and
-stable finger slots across chip object-index changes (swipes). On top of iOSPlus10 0200-0402.
+NE2215 controller: one-transfer message reads, built-in 56-bit-prefix report layout, 1440x3216 range,
+stable finger slots across chip object-index changes (swipes), and edge swipes: a first contact within
+negronitouchedge (160) panel px of the top/bottom edge is reported on that edge. On top of iOSPlus10 0200-0402.
 ---
 diff --git a/bsd/dev/negroni_touch.c b/bsd/dev/negroni_touch.c
-index 1e31599..1c23132 100644
+index 1e31599..826d27b 100644
 --- a/bsd/dev/negroni_touch.c
 +++ b/bsd/dev/negroni_touch.c
-@@ -47,12 +47,21 @@ static struct {
+@@ -47,12 +47,22 @@ static struct {
  	struct tcm tcm;
  	uint32_t active;
  	int x[TCM_MAX_OBJECTS], y[TCM_MAX_OBJECTS];
@@ -18,6 +19,7 @@ index 1e31599..1c23132 100644
 +	uint32_t maxx, maxy;	/* boot-args negronitouchmaxx/maxy: touch coordinate range */
 +	uint32_t jump;		/* boot-arg negronitouchjump: max panel px a finger may move between reports */
 +	uint32_t dup;		/* boot-arg negronitouchdup: a new index this near a down finger is that finger */
++	uint32_t edge;		/* boot-arg negronitouchedge: first contact this near the top/bottom edge is on it */
 +	uint32_t prev_chip;	/* chip indexes active in the last report */
 +	int slot_of[TCM_MAX_OBJECTS];	/* chip index -> finger slot, -1 = none */
 +	int px[TCM_MAX_OBJECTS], py[TCM_MAX_OBJECTS];	/* last panel position per slot */
@@ -31,7 +33,7 @@ index 1e31599..1c23132 100644
  }
  
  static void
-@@ -79,41 +88,137 @@ touch_i2c_write(void *ctx, const uint8_t *buf, uint32_t len)
+@@ -79,41 +89,152 @@ touch_i2c_write(void *ctx, const uint8_t *buf, uint32_t len)
  	return gpio_i2c_write(ctx, S3908_ADDR, buf, len);
  }
  
@@ -147,6 +149,21 @@ index 1e31599..1c23132 100644
 +		uint32_t bit = 1u << sl;
 +		int x = (int)((uint64_t)MIN(o->x, st.maxx - 1) * TOUCH_W / st.maxx);
 +		int y = (int)((uint64_t)MIN(o->y, st.maxy - 1) * TOUCH_H / st.maxy);
++		/*
++		 * Edge swipes: iOS starts the home / Control Center / notification gestures only for a touch that
++		 * goes down on the screen's edge row. On this panel a finger's first contact lands ~120 panel px
++		 * in from the bottom edge (2026-12-01 log: first y 3092 of 3216), so a swipe that starts on the
++		 * glass reads as a drag, not an edge swipe. A finger that goes down within negronitouchedge panel
++		 * px of the top or bottom edge is reported on that edge for its first point; then it follows the
++		 * finger.
++		 */
++		if (!(st.active & bit) && st.edge != 0) {
++			if (o->y + st.edge >= st.maxy) {
++				y = TOUCH_H - 1;
++			} else if (o->y < st.edge) {
++				y = 0;
++			}
++		}
  		mask |= bit;
 -		if (!(st.active & bit) || x != st.x[id] || y != st.y[id]) {
 -			negroni_hid_touch((int)id, 1, x, y);
@@ -184,7 +201,7 @@ index 1e31599..1c23132 100644
  }
  
  static void
-@@ -125,25 +230,131 @@ touch_release_all(void)
+@@ -125,25 +246,131 @@ touch_release_all(void)
  	touch_report();
  }
  
@@ -258,8 +275,7 @@ index 1e31599..1c23132 100644
 +/* A config is usable when it is the chip's known layout or at least starts like a touch layout. */
 +static bool
 +touch_config_usable(void)
- {
--	int rc = 1;
++{
 +	if (st.tcm.config_len < 6) {
 +		return false;
 +	}
@@ -270,14 +286,15 @@ index 1e31599..1c23132 100644
 +	}
 +	return true;
 +}
- 
--	for (int i = 0; i < 50 && !touch_attn(); i++) {
++
 +/* Read and drop queued messages until the controller says idle (ATTN is not trusted here). */
 +static void
 +touch_drain(const char *tag)
-+{
+ {
+-	int rc = 1;
 +	int rc = 0, n = 0;
-+
+ 
+-	for (int i = 0; i < 50 && !touch_attn(); i++) {
 +	for (; n < 50; n++) {
  		rc = tcm_read_message(&st.tcm);
 -		if (rc < 0) {
@@ -289,14 +306,7 @@ index 1e31599..1c23132 100644
 +		if (st.tcm.code == TCM_REPORT_IDENTIFY) {
 +			touch_dump(tag);
 +		}
- 	}
--	printf("NEGRONI TOUCH: drain rc=%d code=%#x hdr %02x %02x %02x %02x bus=%d attn=%d\n",
--	    rc, st.tcm.code, st.tcm.header[0], st.tcm.header[1], st.tcm.header[2],
--	    st.tcm.header[3], st.tcm.transport_error, touch_attn());
--	rc = tcm_get_report_config(&st.tcm, touch_wait_1ms);
--	printf("NEGRONI TOUCH: report config rc=%d len=%u bus=%d\n",
--	    rc, st.tcm.config_len, st.tcm.transport_error);
--	return rc;
++	}
 +	printf("NEGRONI TOUCH: [%s] drained %d message(s), last rc=%d code=%#x bus=%d attn=%d\n",
 +	    tag, n, rc, st.tcm.code, st.tcm.transport_error, touch_attn());
 +}
@@ -323,13 +333,20 @@ index 1e31599..1c23132 100644
 +		st.tcm.config_len = ne2215_layout_len;
 +		printf("NEGRONI TOUCH: using the built-in NE2215 report layout (%u bytes)\n",
 +		    st.tcm.config_len);
-+	}
+ 	}
+-	printf("NEGRONI TOUCH: drain rc=%d code=%#x hdr %02x %02x %02x %02x bus=%d attn=%d\n",
+-	    rc, st.tcm.code, st.tcm.header[0], st.tcm.header[1], st.tcm.header[2],
+-	    st.tcm.header[3], st.tcm.transport_error, touch_attn());
+-	rc = tcm_get_report_config(&st.tcm, touch_wait_1ms);
+-	printf("NEGRONI TOUCH: report config rc=%d len=%u bus=%d\n",
+-	    rc, st.tcm.config_len, st.tcm.transport_error);
+-	return rc;
 +	touch_drain("B");
 +	return 0;
  }
  
  /*
-@@ -179,21 +390,14 @@ touch_thread(void *arg, wait_result_t result)
+@@ -179,21 +406,14 @@ touch_thread(void *arg, wait_result_t result)
  	    touch_attn(), ti_get_sda(&st.line), ti_get_scl(&st.line));
  
  	if (touch_setup()) {
@@ -357,7 +374,7 @@ index 1e31599..1c23132 100644
  	for (;;) {
  		for (int n = 0; n < 4 && !touch_attn(); n++) {
  			int rc = tcm_read_message(&st.tcm);
-@@ -207,6 +411,27 @@ touch_thread(void *arg, wait_result_t result)
+@@ -207,6 +427,27 @@ touch_thread(void *arg, wait_result_t result)
  				break;
  			}
  			errors = 0;
@@ -385,7 +402,7 @@ index 1e31599..1c23132 100644
  			if (rc == 0 && st.tcm.code == TCM_REPORT_TOUCH && tcm_parse_touch(&st.tcm) == 0) {
  				touch_report();
  			}
-@@ -233,6 +458,28 @@ negroni_touch_init(void)
+@@ -233,6 +474,30 @@ negroni_touch_init(void)
  	if (touch_dark_ms < 10 || touch_dark_ms > 200) {
  		touch_dark_ms = touch_dark_ms < 10 ? 10 : 200;
  	}
@@ -407,6 +424,8 @@ index 1e31599..1c23132 100644
 +	st.jump = 1200;
 +	(void)PE_parse_boot_argn("negronitouchjump", &st.jump, sizeof(st.jump));
 +	st.dup = 400;
++	st.edge = 160;
++	(void)PE_parse_boot_argn("negronitouchedge", &st.edge, sizeof(st.edge));
 +	(void)PE_parse_boot_argn("negronitouchdup", &st.dup, sizeof(st.dup));
 +	for (unsigned i = 0; i < TCM_MAX_OBJECTS; i++) {
 +		st.slot_of[i] = -1;

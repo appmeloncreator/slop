@@ -1,0 +1,44 @@
+name: negroni-ssh-userland
+# SSH over the USB network for the NE2215 iOS 16 root (diagnostics: metal.log, strikes, oslogstream),
+# built with akshaynexus/iOSPlus10's own userland/ssh scripts (dropbear, dash, toybox, usbnetcfg,
+# usbreboot, oslogstream). Installed into a root with SSH=1 scripts/net/root-add-ssh.sh (key login).
+on:
+  workflow_dispatch:
+    inputs:
+      iosplus10_ref:
+        description: akshaynexus/iOSPlus10 commit or branch
+        default: 146e889
+  push:
+    branches: [ne2215-full]
+    paths: [".github/workflows/negroni-ssh-userland.yml"]
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: iOSPlus10
+        run: |
+          set -eu
+          git clone -q https://github.com/akshaynexus/iOSPlus10.git ip10
+          git -C ip10 checkout -q "${{ inputs.iosplus10_ref || '146e889' }}"
+      - name: Tools
+        run: brew install gnu-sed || true
+      - name: SSH userland
+        working-directory: ip10
+        run: |
+          set -o pipefail
+          sh userland/ssh/fetch.sh 2>&1 | tee ../fetch.log
+          sh userland/ssh/build.sh 2>&1 | tee ../build.log
+      - name: Collect
+        if: always()
+        run: |
+          mkdir -p out/logs
+          cp *.log out/logs/ 2>/dev/null || true
+          cp -R ip10/out/ssh/ios out/ 2>/dev/null || true
+          cp -R ip10/out/ssh/host out/ 2>/dev/null || true
+          (cd out && find . -type f | sort)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: negroni-ssh-userland
+          path: out

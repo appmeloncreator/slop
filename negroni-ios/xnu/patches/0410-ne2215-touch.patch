@@ -1,15 +1,17 @@
 From: NE2215 port
-Subject: negroni touch: NE2215 one-transfer TouchComm reads, report layout, touch range, finger tracking, edge swipes
+Subject: negroni touch: NE2215 TouchComm reads, report layout, touch range, finger tracking, edge swipes, tap latency
 
 NE2215 controller: one-transfer message reads, built-in 56-bit-prefix report layout, 1440x3216 range,
-stable finger slots across chip object-index changes (swipes), and edge swipes: a first contact within
-negronitouchedge (160) panel px of the top/bottom edge is reported on that edge. On top of iOSPlus10 0200-0402.
+stable finger slots across chip object-index changes (swipes), edge swipes (a first contact within
+negronitouchedge=160 panel px of the top/bottom edge is reported on that edge), and short touch reads
+(negronitouchreadlen=72, 77-byte transfers) with the queue drained each poll, so a lift is not late and
+taps no longer read as holds. On top of iOSPlus10 0200-0402.
 ---
 diff --git a/bsd/dev/negroni_touch.c b/bsd/dev/negroni_touch.c
-index 1e31599..826d27b 100644
+index 1e31599..722dd98 100644
 --- a/bsd/dev/negroni_touch.c
 +++ b/bsd/dev/negroni_touch.c
-@@ -47,12 +47,22 @@ static struct {
+@@ -47,12 +47,23 @@ static struct {
  	struct tcm tcm;
  	uint32_t active;
  	int x[TCM_MAX_OBJECTS], y[TCM_MAX_OBJECTS];
@@ -20,6 +22,7 @@ index 1e31599..826d27b 100644
 +	uint32_t jump;		/* boot-arg negronitouchjump: max panel px a finger may move between reports */
 +	uint32_t dup;		/* boot-arg negronitouchdup: a new index this near a down finger is that finger */
 +	uint32_t edge;		/* boot-arg negronitouchedge: first contact this near the top/bottom edge is on it */
++	uint32_t readlen;	/* boot-arg negronitouchreadlen: payload bytes per touch read (72 = 5 fingers) */
 +	uint32_t prev_chip;	/* chip indexes active in the last report */
 +	int slot_of[TCM_MAX_OBJECTS];	/* chip index -> finger slot, -1 = none */
 +	int px[TCM_MAX_OBJECTS], py[TCM_MAX_OBJECTS];	/* last panel position per slot */
@@ -33,7 +36,7 @@ index 1e31599..826d27b 100644
  }
  
  static void
-@@ -79,41 +89,152 @@ touch_i2c_write(void *ctx, const uint8_t *buf, uint32_t len)
+@@ -79,41 +90,152 @@ touch_i2c_write(void *ctx, const uint8_t *buf, uint32_t len)
  	return gpio_i2c_write(ctx, S3908_ADDR, buf, len);
  }
  
@@ -201,7 +204,7 @@ index 1e31599..826d27b 100644
  }
  
  static void
-@@ -125,25 +246,131 @@ touch_release_all(void)
+@@ -125,25 +247,131 @@ touch_release_all(void)
  	touch_report();
  }
  
@@ -346,7 +349,7 @@ index 1e31599..826d27b 100644
  }
  
  /*
-@@ -179,21 +406,14 @@ touch_thread(void *arg, wait_result_t result)
+@@ -179,23 +407,25 @@ touch_thread(void *arg, wait_result_t result)
  	    touch_attn(), ti_get_sda(&st.line), ti_get_scl(&st.line));
  
  	if (touch_setup()) {
@@ -365,6 +368,15 @@ index 1e31599..826d27b 100644
  	}
 -	printf("NEGRONI TOUCH: running, %ux%u -> %ux%u, poll 10 ms on ATTN\n",
 -	    TCM_PANEL_MAX_X, TCM_PANEL_MAX_Y, TOUCH_W, TOUCH_H);
++	/*
++	 * Taps read as holds (2026-12-01): every read was the full 133-byte frame, ~12 ms at 100 kHz on the
++	 * bit-banged bus, and at most 4 reads per 10 ms poll, so reports queued up behind a finger and its
++	 * lift came late. Touch reports are 7 + 12 per finger: read 4 + readlen + 1 bytes (setup, with its
++	 * longer messages, used the full frame) and read until the controller has nothing queued.
++	 */
++	if (st.readlen >= 8 && st.readlen + 5u <= TCM_ONESHOT_LEN) {
++		st.tcm.oneshot_len = st.readlen + 5u;
++	}
 +	printf("NEGRONI TOUCH: running, %ux%u -> %ux%u, poll 10 ms on ATTN, slow=%u mode=%#x cfg=%u\n",
 +	    st.maxx, st.maxy, TOUCH_W, TOUCH_H, st.slow, st.tcm.frame_mode,
 +	    st.tcm.config_len);
@@ -372,9 +384,12 @@ index 1e31599..826d27b 100644
 -	unsigned errors = 0;
 +	unsigned errors = 0, logged = 0;
  	for (;;) {
- 		for (int n = 0; n < 4 && !touch_attn(); n++) {
+-		for (int n = 0; n < 4 && !touch_attn(); n++) {
++		for (int n = 0; n < 16 && !touch_attn(); n++) {
  			int rc = tcm_read_message(&st.tcm);
-@@ -207,6 +427,27 @@ touch_thread(void *arg, wait_result_t result)
+ 			if (rc < 0) {
+ 				if ((errors++ % 100u) == 0) {
+@@ -207,6 +437,27 @@ touch_thread(void *arg, wait_result_t result)
  				break;
  			}
  			errors = 0;
@@ -402,7 +417,7 @@ index 1e31599..826d27b 100644
  			if (rc == 0 && st.tcm.code == TCM_REPORT_TOUCH && tcm_parse_touch(&st.tcm) == 0) {
  				touch_report();
  			}
-@@ -233,6 +474,30 @@ negroni_touch_init(void)
+@@ -233,6 +484,32 @@ negroni_touch_init(void)
  	if (touch_dark_ms < 10 || touch_dark_ms > 200) {
  		touch_dark_ms = touch_dark_ms < 10 ? 10 : 200;
  	}
@@ -425,6 +440,8 @@ index 1e31599..826d27b 100644
 +	(void)PE_parse_boot_argn("negronitouchjump", &st.jump, sizeof(st.jump));
 +	st.dup = 400;
 +	st.edge = 160;
++	st.readlen = 72;
++	(void)PE_parse_boot_argn("negronitouchreadlen", &st.readlen, sizeof(st.readlen));
 +	(void)PE_parse_boot_argn("negronitouchedge", &st.edge, sizeof(st.edge));
 +	(void)PE_parse_boot_argn("negronitouchdup", &st.dup, sizeof(st.dup));
 +	for (unsigned i = 0; i < TCM_MAX_OBJECTS; i++) {
@@ -434,15 +451,16 @@ index 1e31599..826d27b 100644
  		printf("NEGRONI TOUCH: disabled (negronitouch=0)\n");
  		return;
 diff --git a/bsd/dev/negroni_touch/syna_tcm.h b/bsd/dev/negroni_touch/syna_tcm.h
-index 27ca6a3..2aac4dc 100755
+index 27ca6a3..3fa7186 100755
 --- a/bsd/dev/negroni_touch/syna_tcm.h
 +++ b/bsd/dev/negroni_touch/syna_tcm.h
-@@ -71,8 +71,72 @@ struct tcm {
+@@ -71,8 +71,74 @@ struct tcm {
  	uint8_t header[4];	/* last wire header, for diagnostics */
  	int transport_error;	/* preserve the bus driver's failure code */
  	struct tcm_object obj[TCM_MAX_OBJECTS];
 +	/* NE2215: framing variants (boot-arg negronitouchframe) and the last raw continued read */
 +	uint32_t frame_mode;
++	uint32_t oneshot_len;	/* NE2215: bytes per one-transfer read, 0 = TCM_ONESHOT_LEN */
 +	int frame_fail;		/* 0 ok, 1 marker, 2 continued code, 3 padding, 4 single-read code */
 +	uint32_t raw_len;	/* bytes read in the last continued read */
 +	uint8_t raw_head[8];	/* its first bytes */
@@ -470,7 +488,8 @@ index 27ca6a3..2aac4dc 100755
 +{
 +	uint8_t *hdr = t->header;
 +	uint8_t *buf = t->raw;
-+	uint32_t total = TCM_ONESHOT_LEN, len;
++	uint32_t total = (t->oneshot_len >= 4u + 1u + 8u && t->oneshot_len <= TCM_ONESHOT_LEN) ?
++	    t->oneshot_len : TCM_ONESHOT_LEN, len;
 +
 +	t->code = 0;
 +	t->payload_len = 0;
@@ -510,7 +529,7 @@ index 27ca6a3..2aac4dc 100755
  /*
   * Read one message. 0: message in t->code / t->payload; 1: nothing pending
   * (no marker, the controller has no data); <0: transport or framing error.
-@@ -80,9 +144,11 @@ struct tcm {
+@@ -80,9 +146,11 @@ struct tcm {
  static inline int tcm_read_message(struct tcm *t)
  {
  	uint8_t *hdr = t->header;
@@ -523,7 +542,7 @@ index 27ca6a3..2aac4dc 100755
  	t->code = 0;
  	t->payload_len = 0;
  	for (uint32_t i = 0; i < 4; i++)
-@@ -104,13 +170,43 @@ static inline int tcm_read_message(struct tcm *t)
+@@ -104,13 +172,43 @@ static inline int tcm_read_message(struct tcm *t)
  		return 0;
  	if (len > TCM_MAX_PAYLOAD)
  		return -2;

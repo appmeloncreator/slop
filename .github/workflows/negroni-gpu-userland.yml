@@ -10,6 +10,9 @@ on:
       iosplus10_ref:
         description: akshaynexus/iOSPlus10 commit or branch
         default: 146e889
+  push:
+    branches: [ne2215-full]
+    paths: [".github/workflows/negroni-gpu-userland.yml"]
 concurrency:
   group: negroni-gpu-userland-${{ github.ref }}
   cancel-in-progress: true

@@ -32,7 +32,9 @@ jobs:
 
       - name: Tools
         run: |
-          brew install meson ninja llvm cmake vulkan-headers glslang uv ldid || true
+          brew install meson ninja llvm cmake vulkan-headers glslang uv ldid bison flex xz || true
+          brew --prefix bison; ls "$(brew --prefix bison)/bin/bison"
+          python3 -m pip install --break-system-packages -q mako pyyaml packaging || pip3 install -q mako pyyaml packaging || true
           rustup toolchain install 1.98.0 --profile minimal --target aarch64-apple-ios --target aarch64-apple-darwin
           rustup default 1.98.0
           ls -d /Applications/Xcode*.app

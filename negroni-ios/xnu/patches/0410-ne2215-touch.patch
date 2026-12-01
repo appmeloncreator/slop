@@ -1,17 +1,19 @@
 From: NE2215 port
-Subject: negroni touch: NE2215 TouchComm reads, report layout, touch range, finger tracking, edge swipes, tap latency
+Subject: negroni touch: NE2215 TouchComm reads, report layout, touch range, finger tracking, edge swipes, tap latency, grip rejection
 
 NE2215 controller: one-transfer message reads, built-in 56-bit-prefix report layout, 1440x3216 range,
 stable finger slots across chip object-index changes (swipes), edge swipes (a first contact within
 negronitouchedge=160 panel px of the top/bottom edge is reported on that edge), and short touch reads
-(negronitouchreadlen=72, 77-byte transfers) with the queue drained each poll, so a lift is not late and
-taps no longer read as holds. On top of iOSPlus10 0200-0402.
+(negronitouchreadlen=72, 77-byte transfers) with the queue drained each poll. Grip rejection on the
+curved sides (negronitouchgrip=16: a side contact is held back until it moves negronitouchgripin=120 px
+in), 4x I2C clock after setup with automatic fallback (negronitouchfast=4), 4 ms polling while a finger
+is down, and a lift watchdog (negronitouchlift=250 ms). On top of iOSPlus10 0200-0402.
 ---
 diff --git a/bsd/dev/negroni_touch.c b/bsd/dev/negroni_touch.c
-index 1e31599..722dd98 100644
+index 1e31599..778f7d2 100644
 --- a/bsd/dev/negroni_touch.c
 +++ b/bsd/dev/negroni_touch.c
-@@ -47,12 +47,23 @@ static struct {
+@@ -47,12 +47,35 @@ static struct {
  	struct tcm tcm;
  	uint32_t active;
  	int x[TCM_MAX_OBJECTS], y[TCM_MAX_OBJECTS];
@@ -24,6 +26,13 @@ index 1e31599..722dd98 100644
 +	uint32_t edge;		/* boot-arg negronitouchedge: first contact this near the top/bottom edge is on it */
 +	uint32_t readlen;	/* boot-arg negronitouchreadlen: payload bytes per touch read (72 = 5 fingers) */
 +	uint32_t prev_chip;	/* chip indexes active in the last report */
++	unsigned fast;		/* boot-arg negronitouchfast: I2C speed-up after setup (1 = 100 kHz, 4 = 400 kHz) */
++	bool running;		/* setup done: touch_udelay may use the speed-up */
++	uint32_t grip;		/* boot-arg negronitouchgrip: side-edge band (panel px) where a new contact is a grip */
++	uint32_t gripin;	/* boot-arg negronitouchgripin: a grip that moves this far in becomes a finger */
++	uint32_t gripped;	/* chip indexes held back as grips */
++	uint32_t liftms;	/* boot-arg negronitouchlift: no report this long with a finger down = lifted */
++	uint64_t last_abs;	/* the last touch report */
 +	int slot_of[TCM_MAX_OBJECTS];	/* chip index -> finger slot, -1 = none */
 +	int px[TCM_MAX_OBJECTS], py[TCM_MAX_OBJECTS];	/* last panel position per slot */
  } st;
@@ -32,11 +41,16 @@ index 1e31599..722dd98 100644
  touch_udelay(unsigned us)
  {
 -	delay((int)us);
-+	delay((int)(us * (st.slow ? st.slow : 1u)));
++	unsigned slow = st.slow ? st.slow : 1u;
++	if (st.running && st.fast > 1 && us > 1) {
++		delay_for_interval((us * 1000u * slow) / st.fast, 1);
++		return;
++	}
++	delay((int)(us * slow));
  }
  
  static void
-@@ -79,41 +90,152 @@ touch_i2c_write(void *ctx, const uint8_t *buf, uint32_t len)
+@@ -79,41 +102,190 @@ touch_i2c_write(void *ctx, const uint8_t *buf, uint32_t len)
  	return gpio_i2c_write(ctx, S3908_ADDR, buf, len);
  }
  
@@ -64,8 +78,45 @@ index 1e31599..722dd98 100644
  
  	for (unsigned id = 0; id < TCM_MAX_OBJECTS; ++id) {
 +		slot_new[id] = -1;
-+		if (st.tcm.obj[id].status != 0) {
++		if (st.tcm.obj[id].status != 0 && st.tcm.obj[id].status != 6) {	/* 6: palm */
 +			cur |= 1u << id;
++		}
++	}
++	/*
++	 * Grip rejection (2026-12-01 log: contacts pinned at x 0 / 1439 for seconds while the user tapped
++	 * elsewhere). The NE2215's screen curves over both sides; the hand holding the phone touches the
++	 * curve and the chip reports it as a finger clamped to the edge. iOS then sees a second finger held
++	 * down, so taps turned into holds or two-finger touches. A contact that goes down within grip panel px
++	 * of the left or right edge is held back until it moves gripin px inwards: then it is reported from
++	 * there on as a new finger. One that never moves in is never reported.
++	 */
++	if (st.grip != 0) {
++		for (unsigned id = 0; id < TCM_MAX_OBJECTS; ++id) {
++			uint32_t b = 1u << id;
++			if (!(cur & b)) {
++				st.gripped &= ~b;
++				continue;
++			}
++			const struct tcm_object *o = &st.tcm.obj[id];
++			bool continuing = (st.prev_chip & b) && st.slot_of[id] >= 0;
++			bool at_edge = o->x < st.grip || o->x + st.grip >= st.maxx;
++			if (!continuing && !(st.gripped & b) && at_edge) {
++				st.gripped |= b;
++				if (st.log) {
++					printf("NEGRONI TOUCH: grip at %u,%u held back\n", o->x, o->y);
++				}
++			}
++			if (st.gripped & b) {
++				uint32_t in = o->x < st.maxx / 2 ? o->x : st.maxx - 1 - MIN(o->x, st.maxx - 1);
++				if (in >= st.gripin) {
++					st.gripped &= ~b;
++					if (st.log) {
++						printf("NEGRONI TOUCH: grip at %u,%u moved in: a finger\n", o->x, o->y);
++					}
++				} else {
++					cur &= ~b;
++				}
++			}
 +		}
 +	}
 +	/* indexes seen last report keep their slot */
@@ -201,10 +252,11 @@ index 1e31599..722dd98 100644
  	}
  	st.active = mask;
 +	st.prev_chip = cur;
++	st.last_abs = mach_absolute_time();
  }
  
  static void
-@@ -125,25 +247,131 @@ touch_release_all(void)
+@@ -125,25 +297,131 @@ touch_release_all(void)
  	touch_report();
  }
  
@@ -349,7 +401,7 @@ index 1e31599..722dd98 100644
  }
  
  /*
-@@ -179,23 +407,25 @@ touch_thread(void *arg, wait_result_t result)
+@@ -179,23 +457,28 @@ touch_thread(void *arg, wait_result_t result)
  	    touch_attn(), ti_get_sda(&st.line), ti_get_scl(&st.line));
  
  	if (touch_setup()) {
@@ -365,9 +417,7 @@ index 1e31599..722dd98 100644
 -		}
 +		printf("NEGRONI TOUCH: no report config; stopping\n");
 +		goto out;
- 	}
--	printf("NEGRONI TOUCH: running, %ux%u -> %ux%u, poll 10 ms on ATTN\n",
--	    TCM_PANEL_MAX_X, TCM_PANEL_MAX_Y, TOUCH_W, TOUCH_H);
++	}
 +	/*
 +	 * Taps read as holds (2026-12-01): every read was the full 133-byte frame, ~12 ms at 100 kHz on the
 +	 * bit-banged bus, and at most 4 reads per 10 ms poll, so reports queued up behind a finger and its
@@ -376,7 +426,12 @@ index 1e31599..722dd98 100644
 +	 */
 +	if (st.readlen >= 8 && st.readlen + 5u <= TCM_ONESHOT_LEN) {
 +		st.tcm.oneshot_len = st.readlen + 5u;
-+	}
+ 	}
+-	printf("NEGRONI TOUCH: running, %ux%u -> %ux%u, poll 10 ms on ATTN\n",
+-	    TCM_PANEL_MAX_X, TCM_PANEL_MAX_Y, TOUCH_W, TOUCH_H);
++	st.running = true;
++	printf("NEGRONI TOUCH: I2C x%u after setup, grip %u px (in %u), lift watchdog %u ms\n", st.fast,
++	    st.grip, st.gripin, st.liftms);
 +	printf("NEGRONI TOUCH: running, %ux%u -> %ux%u, poll 10 ms on ATTN, slow=%u mode=%#x cfg=%u\n",
 +	    st.maxx, st.maxy, TOUCH_W, TOUCH_H, st.slow, st.tcm.frame_mode,
 +	    st.tcm.config_len);
@@ -389,7 +444,15 @@ index 1e31599..722dd98 100644
  			int rc = tcm_read_message(&st.tcm);
  			if (rc < 0) {
  				if ((errors++ % 100u) == 0) {
-@@ -207,6 +437,27 @@ touch_thread(void *arg, wait_result_t result)
+@@ -204,14 +487,55 @@ touch_thread(void *arg, wait_result_t result)
+ 				if (errors == 10) {
+ 					touch_release_all();
+ 				}
++				if (st.fast > 1 && errors >= 3) {
++					st.fast /= 2;
++					errors = 0;
++					printf("NEGRONI TOUCH: read errors at the faster clock; I2C now x%u\n", st.fast);
++				}
  				break;
  			}
  			errors = 0;
@@ -417,7 +480,28 @@ index 1e31599..722dd98 100644
  			if (rc == 0 && st.tcm.code == TCM_REPORT_TOUCH && tcm_parse_touch(&st.tcm) == 0) {
  				touch_report();
  			}
-@@ -233,6 +484,32 @@ negroni_touch_init(void)
+ 		}
+-		IOSleep(st.active == 0 && __atomic_load_n(&negroni_display_asleep, __ATOMIC_ACQUIRE) ? touch_dark_ms : 10);
++		/*
++		 * Lift watchdog: the chip repeats its report every frame while a finger is down, even a still one
++		 * (2026-12-01 log: the same object for over a second), so a finger with no report for liftms was
++		 * lifted and its lift report lost.
++		 */
++		if (st.active != 0 && st.liftms != 0 && touch_attn()) {
++			uint64_t now = mach_absolute_time(), lim;
++			nanoseconds_to_absolutetime((uint64_t)st.liftms * NSEC_PER_MSEC, &lim);
++			if (now - st.last_abs > lim) {
++				if (st.log) {
++					printf("NEGRONI TOUCH: no report for %u ms: fingers %#x lifted\n", st.liftms, st.active);
++				}
++				touch_release_all();
++			}
++		}
++		IOSleep(st.active != 0 ? 4 : (__atomic_load_n(&negroni_display_asleep, __ATOMIC_ACQUIRE) ? touch_dark_ms : 10));
+ 	}
+ out:
+ 	(void)thread_terminate(current_thread());
+@@ -233,6 +557,43 @@ negroni_touch_init(void)
  	if (touch_dark_ms < 10 || touch_dark_ms > 200) {
  		touch_dark_ms = touch_dark_ms < 10 ? 10 : 200;
  	}
@@ -444,6 +528,17 @@ index 1e31599..722dd98 100644
 +	(void)PE_parse_boot_argn("negronitouchreadlen", &st.readlen, sizeof(st.readlen));
 +	(void)PE_parse_boot_argn("negronitouchedge", &st.edge, sizeof(st.edge));
 +	(void)PE_parse_boot_argn("negronitouchdup", &st.dup, sizeof(st.dup));
++	st.fast = 4;
++	(void)PE_parse_boot_argn("negronitouchfast", &st.fast, sizeof(st.fast));
++	if (st.fast < 1 || st.fast > 8) {
++		st.fast = 1;
++	}
++	st.grip = 16;
++	st.gripin = 120;
++	st.liftms = 250;
++	(void)PE_parse_boot_argn("negronitouchgrip", &st.grip, sizeof(st.grip));
++	(void)PE_parse_boot_argn("negronitouchgripin", &st.gripin, sizeof(st.gripin));
++	(void)PE_parse_boot_argn("negronitouchlift", &st.liftms, sizeof(st.liftms));
 +	for (unsigned i = 0; i < TCM_MAX_OBJECTS; i++) {
 +		st.slot_of[i] = -1;
 +	}

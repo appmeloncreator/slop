@@ -1,0 +1,131 @@
+From: NE2215 port
+Subject: negroni touch: TCM framing variants + raw-frame diagnostics (NE2215)
+
+boot-args: negronitouchframe=<bits> (1 no padding check, 2 any continued code,
+4 single full re-read), negronitouchslow=<n> (I2C delay x n). Logs the raw
+continued-read bytes after the report-config attempt. Default behaviour unchanged.
+---
+diff --git a/bsd/dev/negroni_touch.c b/bsd/dev/negroni_touch.c
+index f2d8d24..ca9bc82 100644
+--- a/bsd/dev/negroni_touch.c
++++ b/bsd/dev/negroni_touch.c
+@@ -44,12 +44,13 @@ static struct {
+ 	struct tcm tcm;
+ 	uint32_t active;
+ 	int x[TCM_MAX_OBJECTS], y[TCM_MAX_OBJECTS];
++	unsigned slow;		/* boot-arg negronitouchslow: I2C delay multiplier (1 = 100 kHz) */
+ } st;
+ 
+ static void
+ touch_udelay(unsigned us)
+ {
+-	delay((int)us);
++	delay((int)(us * (st.slow ? st.slow : 1u)));
+ }
+ 
+ static void
+@@ -136,6 +137,13 @@ touch_setup(void)
+ 	rc = tcm_get_report_config(&st.tcm, touch_wait_1ms);
+ 	printf("NEGRONI TOUCH: report config rc=%d len=%u bus=%d\n",
+ 	    rc, st.tcm.config_len, st.tcm.transport_error);
++	printf("NEGRONI TOUCH: frame mode=%#x slow=%u fail=%d hdr %02x %02x %02x %02x raw[%u] "
++	    "%02x %02x %02x %02x %02x %02x %02x %02x .. %02x %02x %02x %02x\n",
++	    st.tcm.frame_mode, st.slow, st.tcm.frame_fail,
++	    st.tcm.header[0], st.tcm.header[1], st.tcm.header[2], st.tcm.header[3], st.tcm.raw_len,
++	    st.tcm.raw_head[0], st.tcm.raw_head[1], st.tcm.raw_head[2], st.tcm.raw_head[3],
++	    st.tcm.raw_head[4], st.tcm.raw_head[5], st.tcm.raw_head[6], st.tcm.raw_head[7],
++	    st.tcm.raw_tail[0], st.tcm.raw_tail[1], st.tcm.raw_tail[2], st.tcm.raw_tail[3]);
+ 	return rc;
+ }
+ 
+@@ -214,6 +222,10 @@ negroni_touch_init(void)
+ 	st.started = true;
+ 	(void)PE_parse_boot_argn("negronitouch", &enabled, sizeof(enabled));
+ 	(void)PE_parse_boot_argn("negronitouchlog", &st.log, sizeof(st.log));
++	/* NE2215 bring-up: TCM framing variant bits (syna_tcm.h TCM_FRAME_*) and I2C slow-down */
++	(void)PE_parse_boot_argn("negronitouchframe", &st.tcm.frame_mode, sizeof(st.tcm.frame_mode));
++	st.slow = 1;
++	(void)PE_parse_boot_argn("negronitouchslow", &st.slow, sizeof(st.slow));
+ 	if (!enabled) {
+ 		printf("NEGRONI TOUCH: disabled (negronitouch=0)\n");
+ 		return;
+diff --git a/bsd/dev/negroni_touch/syna_tcm.h b/bsd/dev/negroni_touch/syna_tcm.h
+old mode 100755
+new mode 100644
+index 27ca6a3..1298745
+--- a/bsd/dev/negroni_touch/syna_tcm.h
++++ b/bsd/dev/negroni_touch/syna_tcm.h
+@@ -71,8 +71,19 @@ struct tcm {
+ 	uint8_t header[4];	/* last wire header, for diagnostics */
+ 	int transport_error;	/* preserve the bus driver's failure code */
+ 	struct tcm_object obj[TCM_MAX_OBJECTS];
++	/* NE2215: framing variants (boot-arg negronitouchframe) and the last raw continued read */
++	uint32_t frame_mode;
++	int frame_fail;		/* 0 ok, 1 marker, 2 continued code, 3 padding, 4 single-read code */
++	uint32_t raw_len;	/* bytes read in the last continued read */
++	uint8_t raw_head[8];	/* its first bytes */
++	uint8_t raw_tail[4];	/* its last bytes */
+ };
+ 
++/* frame_mode bits */
++#define TCM_FRAME_NO_PAD	0x1	/* do not require the 0x5A padding byte */
++#define TCM_FRAME_ANY_CONT	0x2	/* do not require 0x03 after the marker */
++#define TCM_FRAME_SINGLE	0x4	/* re-read the whole message: {A5, code, len, payload, 5A} */
++
+ /*
+  * Read one message. 0: message in t->code / t->payload; 1: nothing pending
+  * (no marker, the controller has no data); <0: transport or framing error.
+@@ -80,7 +91,7 @@ struct tcm {
+ static inline int tcm_read_message(struct tcm *t)
+ {
+ 	uint8_t *hdr = t->header;
+-	uint8_t buf[TCM_MAX_PAYLOAD + 3];
++	uint8_t buf[TCM_MAX_PAYLOAD + 8];
+ 	uint32_t len;
+ 
+ 	t->code = 0;
+@@ -104,13 +115,41 @@ static inline int tcm_read_message(struct tcm *t)
+ 		return 0;
+ 	if (len > TCM_MAX_PAYLOAD)
+ 		return -2;
+-	t->transport_error = t->io.read(t->io.ctx, buf, len + 3);
++	/*
++	 * TCM v1 continued read: {A5, 03, payload, 5A} (len + 3). TCM_FRAME_SINGLE instead reads the
++	 * whole message again: {A5, code, len_lo, len_hi, payload, 5A} (len + 5).
++	 */
++	uint32_t off = (t->frame_mode & TCM_FRAME_SINGLE) ? 4u : 2u;
++	uint32_t total = len + off + 1u;
++
++	t->frame_fail = 0;
++	t->transport_error = t->io.read(t->io.ctx, buf, total);
++	t->raw_len = total;
++	for (uint32_t i = 0; i < 8; i++)
++		t->raw_head[i] = buf[i];
++	for (uint32_t i = 0; i < 4; i++)
++		t->raw_tail[i] = buf[total - 4 + i];
+ 	if (t->transport_error)
+ 		return -1;
+-	if (buf[0] != TCM_MARKER || buf[1] != TCM_STATUS_CONTINUED_READ || buf[len + 2] != TCM_PADDING)
++	if (buf[0] != TCM_MARKER) {
++		t->frame_fail = 1;
+ 		return -3;
++	}
++	if (off == 4u) {
++		if (buf[1] != t->code) {
++			t->frame_fail = 4;
++			return -3;
++		}
++	} else if (!(t->frame_mode & TCM_FRAME_ANY_CONT) && buf[1] != TCM_STATUS_CONTINUED_READ) {
++		t->frame_fail = 2;
++		return -3;
++	}
++	if (!(t->frame_mode & TCM_FRAME_NO_PAD) && buf[total - 1] != TCM_PADDING) {
++		t->frame_fail = 3;
++		return -3;
++	}
+ 	for (uint32_t i = 0; i < len; i++)
+-		t->payload[i] = buf[2 + i];
++		t->payload[i] = buf[off + i];
+ 	t->payload_len = len;
+ 	return 0;
+ }

@@ -9,10 +9,10 @@ boot-args: negronitouchprefix=<bits> (56), negronitouchmaxx/maxy (1440/3216 pane
 chip), negronitouchframe=<bits>, negronitouchslow=<n>, negronitouchlog=2 (log first 40 reports).
 ---
 diff --git a/bsd/dev/negroni_touch.c b/bsd/dev/negroni_touch.c
-index f2d8d24..91cc660 100644
+index f2d8d24..73f6a7a 100644
 --- a/bsd/dev/negroni_touch.c
 +++ b/bsd/dev/negroni_touch.c
-@@ -44,12 +44,16 @@ static struct {
+@@ -44,12 +44,21 @@ static struct {
  	struct tcm tcm;
  	uint32_t active;
  	int x[TCM_MAX_OBJECTS], y[TCM_MAX_OBJECTS];
@@ -20,6 +20,11 @@ index f2d8d24..91cc660 100644
 +	unsigned prefix;	/* boot-arg negronitouchprefix: report prefix bits before the objects */
 +	int use_chip_config;	/* boot-arg negronitouchchipcfg=1: trust the config read from the chip */
 +	uint32_t maxx, maxy;	/* boot-args negronitouchmaxx/maxy: touch coordinate range */
++	uint32_t jump;		/* boot-arg negronitouchjump: max panel px a finger may move between reports */
++	uint32_t dup;		/* boot-arg negronitouchdup: a new index this near a down finger is that finger */
++	uint32_t prev_chip;	/* chip indexes active in the last report */
++	int slot_of[TCM_MAX_OBJECTS];	/* chip index -> finger slot, -1 = none */
++	int px[TCM_MAX_OBJECTS], py[TCM_MAX_OBJECTS];	/* last panel position per slot */
  } st;
  
  static void
@@ -30,18 +35,154 @@ index f2d8d24..91cc660 100644
  }
  
  static void
-@@ -88,8 +92,8 @@ touch_report(void)
- 		if (o->status == 0) {
+@@ -76,37 +85,133 @@ touch_i2c_write(void *ctx, const uint8_t *buf, uint32_t len)
+ 	return gpio_i2c_write(ctx, S3908_ADDR, buf, len);
+ }
+ 
++/*
++ * The NE2215 controller can give a moving finger a new object index between two reports
++ * (seen 2026-12-01: index 0 at y 3089, next report index 1 at y 2605, same swipe). Passing the
++ * chip index straight on makes iOS see a lift plus a new tap, so swipes never work. Map chip
++ * indexes to stable finger slots: a chip index that appears in the same report another one
++ * vanished, within negronitouchjump panel pixels of it, keeps that finger's slot.
++ */
++static int
++touch_dist(int ax, int ay, int bx, int by)
++{
++	int dx = ax > bx ? ax - bx : bx - ax;
++	int dy = ay > by ? ay - by : by - ay;
++	return dx > dy ? dx : dy;
++}
++
+ static void
+ touch_report(void)
+ {
+-	uint32_t mask = 0;
++	uint32_t cur = 0, used = 0, mask = 0;
++	int slot_new[TCM_MAX_OBJECTS];
+ 
+ 	for (unsigned id = 0; id < TCM_MAX_OBJECTS; ++id) {
++		slot_new[id] = -1;
++		if (st.tcm.obj[id].status != 0) {
++			cur |= 1u << id;
++		}
++	}
++	/* indexes seen last report keep their slot */
++	for (unsigned id = 0; id < TCM_MAX_OBJECTS; ++id) {
++		if ((cur & (1u << id)) && (st.prev_chip & (1u << id)) && st.slot_of[id] >= 0) {
++			slot_new[id] = st.slot_of[id];
++			used |= 1u << st.slot_of[id];
++		}
++	}
++	/* new indexes take over the nearest slot whose index just vanished */
++	for (unsigned id = 0; id < TCM_MAX_OBJECTS; ++id) {
++		if (!(cur & (1u << id)) || slot_new[id] >= 0) {
++			continue;
++		}
+ 		const struct tcm_object *o = &st.tcm.obj[id];
+-		uint32_t bit = 1u << id;
++		int best = -1, bestd = (int)st.jump + 1;
++		for (unsigned old = 0; old < TCM_MAX_OBJECTS; ++old) {
++			if (!(st.prev_chip & (1u << old)) || (cur & (1u << old)) || st.slot_of[old] < 0) {
++				continue;
++			}
++			int sl = st.slot_of[old];
++			if (used & (1u << sl)) {
++				continue;
++			}
++			int d = touch_dist((int)o->x, (int)o->y, st.px[sl], st.py[sl]);
++			if (d < bestd) {
++				bestd = d;
++				best = sl;
++			}
++		}
++		if (best < 0) {
++			/*
++			 * The chip can also report the new index next to the old one for a report or two
++			 * before dropping the old one. A new index this close to a finger still down is that
++			 * finger: skip it; once the old index goes, it takes the slot above.
++			 */
++			bool dup = false;
++			for (int sl = 0; sl < (int)TCM_MAX_OBJECTS; ++sl) {
++				if ((used & (1u << sl)) && (st.active & (1u << sl)) &&
++				    touch_dist((int)o->x, (int)o->y, st.px[sl], st.py[sl]) <= (int)st.dup) {
++					dup = true;
++					break;
++				}
++			}
++			if (dup) {
++				continue;
++			}
++			for (int sl = 0; sl < (int)TCM_MAX_OBJECTS; ++sl) {
++				if (!(used & (1u << sl)) && !(st.active & (1u << sl))) {
++					best = sl;
++					break;
++				}
++			}
++		}
++		if (best < 0) {
++			for (int sl = 0; sl < (int)TCM_MAX_OBJECTS; ++sl) {
++				if (!(used & (1u << sl))) {
++					best = sl;
++					break;
++				}
++			}
++		}
++		if (best < 0) {
++			continue;
++		}
++		if (st.log >= 2 && (st.active & (1u << best))) {
++			printf("NEGRONI TOUCH: chip index %u continues finger %d (moved %d)\n", id, best, bestd);
++		}
++		slot_new[id] = best;
++		used |= 1u << best;
++	}
+ 
+-		if (o->status == 0) {
++	for (unsigned id = 0; id < TCM_MAX_OBJECTS; ++id) {
++		int sl = slot_new[id];
++		st.slot_of[id] = sl;
++		if (sl < 0) {
  			continue;
  		}
 -		int x = (int)((uint64_t)MIN(o->x, TCM_PANEL_MAX_X - 1) * TOUCH_W / TCM_PANEL_MAX_X);
 -		int y = (int)((uint64_t)MIN(o->y, TCM_PANEL_MAX_Y - 1) * TOUCH_H / TCM_PANEL_MAX_Y);
++		const struct tcm_object *o = &st.tcm.obj[id];
++		uint32_t bit = 1u << sl;
 +		int x = (int)((uint64_t)MIN(o->x, st.maxx - 1) * TOUCH_W / st.maxx);
 +		int y = (int)((uint64_t)MIN(o->y, st.maxy - 1) * TOUCH_H / st.maxy);
  		mask |= bit;
- 		if (!(st.active & bit) || x != st.x[id] || y != st.y[id]) {
- 			negroni_hid_touch((int)id, 1, x, y);
-@@ -118,25 +122,131 @@ touch_release_all(void)
+-		if (!(st.active & bit) || x != st.x[id] || y != st.y[id]) {
+-			negroni_hid_touch((int)id, 1, x, y);
++		st.px[sl] = (int)o->x;
++		st.py[sl] = (int)o->y;
++		if (!(st.active & bit) || x != st.x[sl] || y != st.y[sl]) {
++			negroni_hid_touch(sl, 1, x, y);
+ 			if (st.log && !(st.active & bit)) {
+-				printf("NEGRONI TOUCH: finger %u down %d,%d\n", id, x, y);
++				printf("NEGRONI TOUCH: finger %d down %d,%d\n", sl, x, y);
+ 			}
+ 		}
+-		st.x[id] = x;
+-		st.y[id] = y;
++		st.x[sl] = x;
++		st.y[sl] = y;
+ 	}
+-	for (unsigned id = 0; id < TCM_MAX_OBJECTS; ++id) {
+-		uint32_t bit = 1u << id;
++	for (unsigned sl = 0; sl < TCM_MAX_OBJECTS; ++sl) {
++		uint32_t bit = 1u << sl;
+ 		if ((st.active & bit) && !(mask & bit)) {
+-			negroni_hid_touch((int)id, 0, st.x[id], st.y[id]);
++			negroni_hid_touch((int)sl, 0, st.x[sl], st.y[sl]);
+ 		}
+ 	}
+ 	st.active = mask;
++	st.prev_chip = cur;
+ }
+ 
+ static void
+@@ -118,25 +223,131 @@ touch_release_all(void)
  	touch_report();
  }
  
@@ -59,9 +200,11 @@ index f2d8d24..91cc660 100644
 +
 +static void
 +touch_build_layout(unsigned prefix_bits)
-+{
+ {
+-	int rc = 1;
 +	uint32_t n = 0;
-+
+ 
+-	for (int i = 0; i < 50 && !touch_attn(); i++) {
 +	while (prefix_bits > 0 && n < 12) {
 +		unsigned b = prefix_bits > 32u ? 32u : prefix_bits;
 +		ne2215_layout[n++] = TCM_TOUCH_TIMESTAMP;	/* parsed and ignored */
@@ -130,11 +273,9 @@ index f2d8d24..91cc660 100644
 +/* Read and drop queued messages until the controller says idle (ATTN is not trusted here). */
 +static void
 +touch_drain(const char *tag)
- {
--	int rc = 1;
++{
 +	int rc = 0, n = 0;
- 
--	for (int i = 0; i < 50 && !touch_attn(); i++) {
++
 +	for (; n < 50; n++) {
  		rc = tcm_read_message(&st.tcm);
 -		if (rc < 0) {
@@ -146,7 +287,14 @@ index f2d8d24..91cc660 100644
 +		if (st.tcm.code == TCM_REPORT_IDENTIFY) {
 +			touch_dump(tag);
 +		}
-+	}
+ 	}
+-	printf("NEGRONI TOUCH: drain rc=%d code=%#x hdr %02x %02x %02x %02x bus=%d attn=%d\n",
+-	    rc, st.tcm.code, st.tcm.header[0], st.tcm.header[1], st.tcm.header[2],
+-	    st.tcm.header[3], st.tcm.transport_error, touch_attn());
+-	rc = tcm_get_report_config(&st.tcm, touch_wait_1ms);
+-	printf("NEGRONI TOUCH: report config rc=%d len=%u bus=%d\n",
+-	    rc, st.tcm.config_len, st.tcm.transport_error);
+-	return rc;
 +	printf("NEGRONI TOUCH: [%s] drained %d message(s), last rc=%d code=%#x bus=%d attn=%d\n",
 +	    tag, n, rc, st.tcm.code, st.tcm.transport_error, touch_attn());
 +}
@@ -173,20 +321,13 @@ index f2d8d24..91cc660 100644
 +		st.tcm.config_len = ne2215_layout_len;
 +		printf("NEGRONI TOUCH: using the built-in NE2215 report layout (%u bytes)\n",
 +		    st.tcm.config_len);
- 	}
--	printf("NEGRONI TOUCH: drain rc=%d code=%#x hdr %02x %02x %02x %02x bus=%d attn=%d\n",
--	    rc, st.tcm.code, st.tcm.header[0], st.tcm.header[1], st.tcm.header[2],
--	    st.tcm.header[3], st.tcm.transport_error, touch_attn());
--	rc = tcm_get_report_config(&st.tcm, touch_wait_1ms);
--	printf("NEGRONI TOUCH: report config rc=%d len=%u bus=%d\n",
--	    rc, st.tcm.config_len, st.tcm.transport_error);
--	return rc;
++	}
 +	touch_drain("B");
 +	return 0;
  }
  
  static void
-@@ -164,21 +274,14 @@ touch_thread(void *arg, wait_result_t result)
+@@ -164,21 +375,14 @@ touch_thread(void *arg, wait_result_t result)
  	    touch_attn(), ti_get_sda(&st.line), ti_get_scl(&st.line));
  
  	if (touch_setup()) {
@@ -214,7 +355,7 @@ index f2d8d24..91cc660 100644
  	for (;;) {
  		for (int n = 0; n < 4 && !touch_attn(); n++) {
  			int rc = tcm_read_message(&st.tcm);
-@@ -192,6 +295,27 @@ touch_thread(void *arg, wait_result_t result)
+@@ -192,6 +396,27 @@ touch_thread(void *arg, wait_result_t result)
  				break;
  			}
  			errors = 0;
@@ -242,7 +383,7 @@ index f2d8d24..91cc660 100644
  			if (rc == 0 && st.tcm.code == TCM_REPORT_TOUCH && tcm_parse_touch(&st.tcm) == 0) {
  				touch_report();
  			}
-@@ -214,6 +338,21 @@ negroni_touch_init(void)
+@@ -214,6 +439,28 @@ negroni_touch_init(void)
  	st.started = true;
  	(void)PE_parse_boot_argn("negronitouch", &enabled, sizeof(enabled));
  	(void)PE_parse_boot_argn("negronitouchlog", &st.log, sizeof(st.log));
@@ -261,6 +402,13 @@ index f2d8d24..91cc660 100644
 +	(void)PE_parse_boot_argn("negronitouchmaxy", &st.maxy, sizeof(st.maxy));
 +	if (st.maxx < 16) st.maxx = 1440;
 +	if (st.maxy < 16) st.maxy = 3216;
++	st.jump = 1200;
++	(void)PE_parse_boot_argn("negronitouchjump", &st.jump, sizeof(st.jump));
++	st.dup = 400;
++	(void)PE_parse_boot_argn("negronitouchdup", &st.dup, sizeof(st.dup));
++	for (unsigned i = 0; i < TCM_MAX_OBJECTS; i++) {
++		st.slot_of[i] = -1;
++	}
  	if (!enabled) {
  		printf("NEGRONI TOUCH: disabled (negronitouch=0)\n");
  		return;

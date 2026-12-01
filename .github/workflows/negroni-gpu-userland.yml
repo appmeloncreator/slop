@@ -41,11 +41,15 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-path
           xcrun --sdk iphoneos --show-sdk-version
           echo "LLVM_AS=$(brew --prefix llvm)/bin/llvm-as" >> "$GITHUB_ENV"
+          # scripts/lib/env.sh ends with `[ -d ~/.docker/contexts ] && cp ...` inside "config.json missing":
+          # on a clean runner that returns 1 as the sourced file's last command and set -e ends the script
+          # silently. With the Colima config present, that branch is skipped.
+          mkdir -p "$HOME/.docker-colima"
+          echo '{"currentContext":"colima"}' > "$HOME/.docker-colima/config.json"
 
       - name: Turnip (Vulkan driver)
         working-directory: ip10
-        continue-on-error: true
-        run: sh -x scripts/gpu/turnip-build.sh 2>&1 | tee ../turnip.log; test "${PIPESTATUS[0]}" = 0
+        run: sh scripts/gpu/turnip-build.sh 2>&1 | tee ../turnip.log; test "${PIPESTATUS[0]}" = 0
 
       - name: Metal sources
         working-directory: ip10

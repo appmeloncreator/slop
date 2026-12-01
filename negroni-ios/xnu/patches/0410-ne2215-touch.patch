@@ -1,18 +1,14 @@
 From: NE2215 port
-Subject: negroni touch: NE2215 one-transfer TouchComm reads, report layout, touch range
+Subject: negroni touch: NE2215 one-transfer TouchComm reads, report layout, touch range, finger tracking
 
-The NE2215 controller drops the first payload bytes between the 4-byte header read and the
-continued read: read each message in one transfer (TCM_FRAME_ONESHOT, default) and drain the
-queue. Its touch reports are a 56-bit prefix then 12 bytes per finger (index 4, class 4, x 16,
-y 16, widths 12+12, OEM 32); the layout is built at start-up.
-boot-args: negronitouchprefix=<bits> (56), negronitouchmaxx/maxy (1440/3216 panel pixels), negronitouchchipcfg=1 (use the config read from the
-chip), negronitouchframe=<bits>, negronitouchslow=<n>, negronitouchlog=2 (log first 40 reports).
+NE2215 controller: one-transfer message reads, built-in 56-bit-prefix report layout, 1440x3216 range, and
+stable finger slots across chip object-index changes (swipes). On top of iOSPlus10 0200-0402.
 ---
 diff --git a/bsd/dev/negroni_touch.c b/bsd/dev/negroni_touch.c
-index f2d8d24..73f6a7a 100644
+index 1e31599..1c23132 100644
 --- a/bsd/dev/negroni_touch.c
 +++ b/bsd/dev/negroni_touch.c
-@@ -44,12 +44,21 @@ static struct {
+@@ -47,12 +47,21 @@ static struct {
  	struct tcm tcm;
  	uint32_t active;
  	int x[TCM_MAX_OBJECTS], y[TCM_MAX_OBJECTS];
@@ -35,7 +31,7 @@ index f2d8d24..73f6a7a 100644
  }
  
  static void
-@@ -76,37 +85,133 @@ touch_i2c_write(void *ctx, const uint8_t *buf, uint32_t len)
+@@ -79,41 +88,137 @@ touch_i2c_write(void *ctx, const uint8_t *buf, uint32_t len)
  	return gpio_i2c_write(ctx, S3908_ADDR, buf, len);
  }
  
@@ -154,10 +150,14 @@ index f2d8d24..73f6a7a 100644
  		mask |= bit;
 -		if (!(st.active & bit) || x != st.x[id] || y != st.y[id]) {
 -			negroni_hid_touch((int)id, 1, x, y);
+-			negroni_fp_touch((int)id, 1, x, y);
 +		st.px[sl] = (int)o->x;
 +		st.py[sl] = (int)o->y;
 +		if (!(st.active & bit) || x != st.x[sl] || y != st.y[sl]) {
 +			negroni_hid_touch(sl, 1, x, y);
++			negroni_fp_touch(sl, 1, x, y);
+ 			negroni_input_boost();
+ 			negroni_cpuperf_input();
  			if (st.log && !(st.active & bit)) {
 -				printf("NEGRONI TOUCH: finger %u down %d,%d\n", id, x, y);
 +				printf("NEGRONI TOUCH: finger %d down %d,%d\n", sl, x, y);
@@ -174,7 +174,9 @@ index f2d8d24..73f6a7a 100644
 +		uint32_t bit = 1u << sl;
  		if ((st.active & bit) && !(mask & bit)) {
 -			negroni_hid_touch((int)id, 0, st.x[id], st.y[id]);
+-			negroni_fp_touch((int)id, 0, st.x[id], st.y[id]);
 +			negroni_hid_touch((int)sl, 0, st.x[sl], st.y[sl]);
++			negroni_fp_touch((int)sl, 0, st.x[sl], st.y[sl]);
  		}
  	}
  	st.active = mask;
@@ -182,7 +184,7 @@ index f2d8d24..73f6a7a 100644
  }
  
  static void
-@@ -118,25 +223,131 @@ touch_release_all(void)
+@@ -125,25 +230,131 @@ touch_release_all(void)
  	touch_report();
  }
  
@@ -200,11 +202,9 @@ index f2d8d24..73f6a7a 100644
 +
 +static void
 +touch_build_layout(unsigned prefix_bits)
- {
--	int rc = 1;
++{
 +	uint32_t n = 0;
- 
--	for (int i = 0; i < 50 && !touch_attn(); i++) {
++
 +	while (prefix_bits > 0 && n < 12) {
 +		unsigned b = prefix_bits > 32u ? 32u : prefix_bits;
 +		ne2215_layout[n++] = TCM_TOUCH_TIMESTAMP;	/* parsed and ignored */
@@ -258,7 +258,8 @@ index f2d8d24..73f6a7a 100644
 +/* A config is usable when it is the chip's known layout or at least starts like a touch layout. */
 +static bool
 +touch_config_usable(void)
-+{
+ {
+-	int rc = 1;
 +	if (st.tcm.config_len < 6) {
 +		return false;
 +	}
@@ -269,7 +270,8 @@ index f2d8d24..73f6a7a 100644
 +	}
 +	return true;
 +}
-+
+ 
+-	for (int i = 0; i < 50 && !touch_attn(); i++) {
 +/* Read and drop queued messages until the controller says idle (ATTN is not trusted here). */
 +static void
 +touch_drain(const char *tag)
@@ -326,8 +328,8 @@ index f2d8d24..73f6a7a 100644
 +	return 0;
  }
  
- static void
-@@ -164,21 +375,14 @@ touch_thread(void *arg, wait_result_t result)
+ /*
+@@ -179,21 +390,14 @@ touch_thread(void *arg, wait_result_t result)
  	    touch_attn(), ti_get_sda(&st.line), ti_get_scl(&st.line));
  
  	if (touch_setup()) {
@@ -355,7 +357,7 @@ index f2d8d24..73f6a7a 100644
  	for (;;) {
  		for (int n = 0; n < 4 && !touch_attn(); n++) {
  			int rc = tcm_read_message(&st.tcm);
-@@ -192,6 +396,27 @@ touch_thread(void *arg, wait_result_t result)
+@@ -207,6 +411,27 @@ touch_thread(void *arg, wait_result_t result)
  				break;
  			}
  			errors = 0;
@@ -383,10 +385,10 @@ index f2d8d24..73f6a7a 100644
  			if (rc == 0 && st.tcm.code == TCM_REPORT_TOUCH && tcm_parse_touch(&st.tcm) == 0) {
  				touch_report();
  			}
-@@ -214,6 +439,28 @@ negroni_touch_init(void)
- 	st.started = true;
- 	(void)PE_parse_boot_argn("negronitouch", &enabled, sizeof(enabled));
- 	(void)PE_parse_boot_argn("negronitouchlog", &st.log, sizeof(st.log));
+@@ -233,6 +458,28 @@ negroni_touch_init(void)
+ 	if (touch_dark_ms < 10 || touch_dark_ms > 200) {
+ 		touch_dark_ms = touch_dark_ms < 10 ? 10 : 200;
+ 	}
 +	/* NE2215 bring-up: TCM framing variant bits (syna_tcm.h TCM_FRAME_*) and I2C slow-down */
 +	st.tcm.frame_mode = TCM_FRAME_ONESHOT;
 +	(void)PE_parse_boot_argn("negronitouchframe", &st.tcm.frame_mode, sizeof(st.tcm.frame_mode));
@@ -413,9 +415,7 @@ index f2d8d24..73f6a7a 100644
  		printf("NEGRONI TOUCH: disabled (negronitouch=0)\n");
  		return;
 diff --git a/bsd/dev/negroni_touch/syna_tcm.h b/bsd/dev/negroni_touch/syna_tcm.h
-old mode 100755
-new mode 100644
-index 27ca6a3..2aac4dc
+index 27ca6a3..2aac4dc 100755
 --- a/bsd/dev/negroni_touch/syna_tcm.h
 +++ b/bsd/dev/negroni_touch/syna_tcm.h
 @@ -71,8 +71,72 @@ struct tcm {

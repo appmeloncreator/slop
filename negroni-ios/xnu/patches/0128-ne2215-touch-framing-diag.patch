@@ -1,24 +1,25 @@
 From: NE2215 port
-Subject: negroni touch: NE2215 one-transfer TouchComm reads + report layout
+Subject: negroni touch: NE2215 one-transfer TouchComm reads, report layout, touch range
 
 The NE2215 controller drops the first payload bytes between the 4-byte header read and the
 continued read: read each message in one transfer (TCM_FRAME_ONESHOT, default) and drain the
 queue. Its touch reports are a 56-bit prefix then 12 bytes per finger (index 4, class 4, x 16,
 y 16, widths 12+12, OEM 32); the layout is built at start-up.
-boot-args: negronitouchprefix=<bits> (56), negronitouchchipcfg=1 (use the config read from the
+boot-args: negronitouchprefix=<bits> (56), negronitouchmaxx/maxy (1440/3216 panel pixels), negronitouchchipcfg=1 (use the config read from the
 chip), negronitouchframe=<bits>, negronitouchslow=<n>, negronitouchlog=2 (log first 40 reports).
 ---
 diff --git a/bsd/dev/negroni_touch.c b/bsd/dev/negroni_touch.c
-index f2d8d24..afe9eef 100644
+index f2d8d24..91cc660 100644
 --- a/bsd/dev/negroni_touch.c
 +++ b/bsd/dev/negroni_touch.c
-@@ -44,12 +44,15 @@ static struct {
+@@ -44,12 +44,16 @@ static struct {
  	struct tcm tcm;
  	uint32_t active;
  	int x[TCM_MAX_OBJECTS], y[TCM_MAX_OBJECTS];
 +	unsigned slow;		/* boot-arg negronitouchslow: I2C delay multiplier (1 = 100 kHz) */
 +	unsigned prefix;	/* boot-arg negronitouchprefix: report prefix bits before the objects */
 +	int use_chip_config;	/* boot-arg negronitouchchipcfg=1: trust the config read from the chip */
++	uint32_t maxx, maxy;	/* boot-args negronitouchmaxx/maxy: touch coordinate range */
  } st;
  
  static void
@@ -29,7 +30,18 @@ index f2d8d24..afe9eef 100644
  }
  
  static void
-@@ -118,25 +121,131 @@ touch_release_all(void)
+@@ -88,8 +92,8 @@ touch_report(void)
+ 		if (o->status == 0) {
+ 			continue;
+ 		}
+-		int x = (int)((uint64_t)MIN(o->x, TCM_PANEL_MAX_X - 1) * TOUCH_W / TCM_PANEL_MAX_X);
+-		int y = (int)((uint64_t)MIN(o->y, TCM_PANEL_MAX_Y - 1) * TOUCH_H / TCM_PANEL_MAX_Y);
++		int x = (int)((uint64_t)MIN(o->x, st.maxx - 1) * TOUCH_W / st.maxx);
++		int y = (int)((uint64_t)MIN(o->y, st.maxy - 1) * TOUCH_H / st.maxy);
+ 		mask |= bit;
+ 		if (!(st.active & bit) || x != st.x[id] || y != st.y[id]) {
+ 			negroni_hid_touch((int)id, 1, x, y);
+@@ -118,25 +122,131 @@ touch_release_all(void)
  	touch_report();
  }
  
@@ -174,7 +186,7 @@ index f2d8d24..afe9eef 100644
  }
  
  static void
-@@ -164,21 +273,14 @@ touch_thread(void *arg, wait_result_t result)
+@@ -164,21 +274,14 @@ touch_thread(void *arg, wait_result_t result)
  	    touch_attn(), ti_get_sda(&st.line), ti_get_scl(&st.line));
  
  	if (touch_setup()) {
@@ -194,7 +206,7 @@ index f2d8d24..afe9eef 100644
 -	printf("NEGRONI TOUCH: running, %ux%u -> %ux%u, poll 10 ms on ATTN\n",
 -	    TCM_PANEL_MAX_X, TCM_PANEL_MAX_Y, TOUCH_W, TOUCH_H);
 +	printf("NEGRONI TOUCH: running, %ux%u -> %ux%u, poll 10 ms on ATTN, slow=%u mode=%#x cfg=%u\n",
-+	    TCM_PANEL_MAX_X, TCM_PANEL_MAX_Y, TOUCH_W, TOUCH_H, st.slow, st.tcm.frame_mode,
++	    st.maxx, st.maxy, TOUCH_W, TOUCH_H, st.slow, st.tcm.frame_mode,
 +	    st.tcm.config_len);
  
 -	unsigned errors = 0;
@@ -202,7 +214,7 @@ index f2d8d24..afe9eef 100644
  	for (;;) {
  		for (int n = 0; n < 4 && !touch_attn(); n++) {
  			int rc = tcm_read_message(&st.tcm);
-@@ -192,6 +294,27 @@ touch_thread(void *arg, wait_result_t result)
+@@ -192,6 +295,27 @@ touch_thread(void *arg, wait_result_t result)
  				break;
  			}
  			errors = 0;
@@ -230,7 +242,7 @@ index f2d8d24..afe9eef 100644
  			if (rc == 0 && st.tcm.code == TCM_REPORT_TOUCH && tcm_parse_touch(&st.tcm) == 0) {
  				touch_report();
  			}
-@@ -214,6 +337,15 @@ negroni_touch_init(void)
+@@ -214,6 +338,21 @@ negroni_touch_init(void)
  	st.started = true;
  	(void)PE_parse_boot_argn("negronitouch", &enabled, sizeof(enabled));
  	(void)PE_parse_boot_argn("negronitouchlog", &st.log, sizeof(st.log));
@@ -243,6 +255,12 @@ index f2d8d24..afe9eef 100644
 +	(void)PE_parse_boot_argn("negronitouchprefix", &st.prefix, sizeof(st.prefix));
 +	(void)PE_parse_boot_argn("negronitouchchipcfg", &st.use_chip_config, sizeof(st.use_chip_config));
 +	touch_build_layout(st.prefix);
++	st.maxx = 1440;
++	st.maxy = 3216;
++	(void)PE_parse_boot_argn("negronitouchmaxx", &st.maxx, sizeof(st.maxx));
++	(void)PE_parse_boot_argn("negronitouchmaxy", &st.maxy, sizeof(st.maxy));
++	if (st.maxx < 16) st.maxx = 1440;
++	if (st.maxy < 16) st.maxy = 3216;
  	if (!enabled) {
  		printf("NEGRONI TOUCH: disabled (negronitouch=0)\n");
  		return;

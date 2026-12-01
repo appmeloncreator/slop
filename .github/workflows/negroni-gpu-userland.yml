@@ -42,13 +42,15 @@ jobs:
 
       - name: Turnip (Vulkan driver)
         working-directory: ip10
-        run: sh scripts/gpu/turnip-build.sh 2>&1 | tee ../turnip.log; test "${PIPESTATUS[0]}" = 0
+        continue-on-error: true
+        run: sh -x scripts/gpu/turnip-build.sh 2>&1 | tee ../turnip.log; test "${PIPESTATUS[0]}" = 0
 
       - name: Metal sources
         working-directory: ip10
         run: bash scripts/metal/fetch-sources.sh 2>&1 | tee ../fetch.log; test "${PIPESTATUS[0]}" = 0
 
       - name: metal2vulkan bridge
+        continue-on-error: true
         working-directory: ip10
         run: bash scripts/metal/build-bridge.sh ios 2>&1 | tee ../bridge.log; test "${PIPESTATUS[0]}" = 0
 

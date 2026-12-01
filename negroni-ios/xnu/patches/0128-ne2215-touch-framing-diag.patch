@@ -1,21 +1,24 @@
 From: NE2215 port
-Subject: negroni touch: NE2215 one-transfer TouchComm reads + chip report layout
+Subject: negroni touch: NE2215 one-transfer TouchComm reads + report layout
 
 The NE2215 controller drops the first payload bytes between the 4-byte header read and the
-continued read. Default to TCM_FRAME_ONESHOT (header + payload + padding in one transfer),
-drain queued messages until idle, and fall back to the chip layout seen in the dumps.
-boot-args: negronitouchframe=<bits> (8 one-transfer, 1 no padding check, 2/4 old variants),
-negronitouchslow=<n>, negronitouchlog=2 (log the first 30 raw messages).
+continued read: read each message in one transfer (TCM_FRAME_ONESHOT, default) and drain the
+queue. Its touch reports are a 56-bit prefix then 12 bytes per finger (index 4, class 4, x 16,
+y 16, widths 12+12, OEM 32); the layout is built at start-up.
+boot-args: negronitouchprefix=<bits> (56), negronitouchchipcfg=1 (use the config read from the
+chip), negronitouchframe=<bits>, negronitouchslow=<n>, negronitouchlog=2 (log first 40 reports).
 ---
 diff --git a/bsd/dev/negroni_touch.c b/bsd/dev/negroni_touch.c
-index f2d8d24..85ff7ab 100644
+index f2d8d24..afe9eef 100644
 --- a/bsd/dev/negroni_touch.c
 +++ b/bsd/dev/negroni_touch.c
-@@ -44,12 +44,13 @@ static struct {
+@@ -44,12 +44,15 @@ static struct {
  	struct tcm tcm;
  	uint32_t active;
  	int x[TCM_MAX_OBJECTS], y[TCM_MAX_OBJECTS];
 +	unsigned slow;		/* boot-arg negronitouchslow: I2C delay multiplier (1 = 100 kHz) */
++	unsigned prefix;	/* boot-arg negronitouchprefix: report prefix bits before the objects */
++	int use_chip_config;	/* boot-arg negronitouchchipcfg=1: trust the config read from the chip */
  } st;
  
  static void
@@ -26,7 +29,7 @@ index f2d8d24..85ff7ab 100644
  }
  
  static void
-@@ -118,25 +119,113 @@ touch_release_all(void)
+@@ -118,25 +121,131 @@ touch_release_all(void)
  	touch_report();
  }
  
@@ -34,24 +37,42 @@ index f2d8d24..85ff7ab 100644
 -static int
 -touch_setup(void)
 +/*
-+ * NE2215 controller's own touch report layout, as read back (in pieces) on 2026-11-30:
-+ * {18 08, 01, 06 04, 07 04, 08 10, 09 10, 0b 0c, 0c 0c, cb 20, 03, 00}: active count 8 bits, then
-+ * per active object index 4, class 4, x 16, y 16, x width 12, y width 12, OEM field 32 bits.
-+ * Used when the one-transfer config read does not come back clean.
++ * NE2215 touch report layout, from reports logged on 2026-11-30: a prefix of other fields
++ * (56 bits, all zero when seen; boot-arg negronitouchprefix=<bits>), then per active object
++ * 12 bytes: index 4, class 4, x 16, y 16, x width 12, y width 12, OEM field 32 bits.
++ * One finger = 19-byte report, two = 31.
 + */
-+static const uint8_t ne2215_chip_layout[] = {
-+	TCM_TOUCH_NUM_OF_ACTIVE_OBJECTS, 8,
-+	TCM_TOUCH_FOREACH_ACTIVE_OBJECT,
-+	TCM_TOUCH_OBJECT_N_INDEX, 4,
-+	TCM_TOUCH_OBJECT_N_CLASSIFICATION, 4,
-+	TCM_TOUCH_OBJECT_N_X_POSITION, 16,
-+	TCM_TOUCH_OBJECT_N_Y_POSITION, 16,
-+	0x0b, 12,
-+	0x0c, 12,
-+	0xcb, 32,
-+	TCM_TOUCH_FOREACH_END,
-+	TCM_TOUCH_END,
-+};
++static uint8_t ne2215_layout[32];
++static uint32_t ne2215_layout_len;
++
++static void
++touch_build_layout(unsigned prefix_bits)
++{
++	uint32_t n = 0;
++
++	while (prefix_bits > 0 && n < 12) {
++		unsigned b = prefix_bits > 32u ? 32u : prefix_bits;
++		ne2215_layout[n++] = TCM_TOUCH_TIMESTAMP;	/* parsed and ignored */
++		ne2215_layout[n++] = (uint8_t)b;
++		prefix_bits -= b;
++	}
++	static const uint8_t obj[] = {
++		TCM_TOUCH_FOREACH_ACTIVE_OBJECT,
++		TCM_TOUCH_OBJECT_N_INDEX, 4,
++		TCM_TOUCH_OBJECT_N_CLASSIFICATION, 4,
++		TCM_TOUCH_OBJECT_N_X_POSITION, 16,
++		TCM_TOUCH_OBJECT_N_Y_POSITION, 16,
++		0x0b, 12,
++		0x0c, 12,
++		0xcb, 32,
++		TCM_TOUCH_FOREACH_END,
++		TCM_TOUCH_END,
++	};
++	for (uint32_t i = 0; i < sizeof(obj); i++) {
++		ne2215_layout[n++] = obj[i];
++	}
++	ne2215_layout_len = n;
++}
 +
 +/* The last read in full, 32 bytes per line. */
 +static void
@@ -82,8 +103,7 @@ index f2d8d24..85ff7ab 100644
 +/* A config is usable when it is the chip's known layout or at least starts like a touch layout. */
 +static bool
 +touch_config_usable(void)
- {
--	int rc = 1;
++{
 +	if (st.tcm.config_len < 6) {
 +		return false;
 +	}
@@ -94,14 +114,15 @@ index f2d8d24..85ff7ab 100644
 +	}
 +	return true;
 +}
- 
--	for (int i = 0; i < 50 && !touch_attn(); i++) {
++
 +/* Read and drop queued messages until the controller says idle (ATTN is not trusted here). */
 +static void
 +touch_drain(const char *tag)
-+{
+ {
+-	int rc = 1;
 +	int rc = 0, n = 0;
-+
+ 
+-	for (int i = 0; i < 50 && !touch_attn(); i++) {
 +	for (; n < 50; n++) {
  		rc = tcm_read_message(&st.tcm);
 -		if (rc < 0) {
@@ -113,14 +134,7 @@ index f2d8d24..85ff7ab 100644
 +		if (st.tcm.code == TCM_REPORT_IDENTIFY) {
 +			touch_dump(tag);
 +		}
- 	}
--	printf("NEGRONI TOUCH: drain rc=%d code=%#x hdr %02x %02x %02x %02x bus=%d attn=%d\n",
--	    rc, st.tcm.code, st.tcm.header[0], st.tcm.header[1], st.tcm.header[2],
--	    st.tcm.header[3], st.tcm.transport_error, touch_attn());
--	rc = tcm_get_report_config(&st.tcm, touch_wait_1ms);
--	printf("NEGRONI TOUCH: report config rc=%d len=%u bus=%d\n",
--	    rc, st.tcm.config_len, st.tcm.transport_error);
--	return rc;
++	}
 +	printf("NEGRONI TOUCH: [%s] drained %d message(s), last rc=%d code=%#x bus=%d attn=%d\n",
 +	    tag, n, rc, st.tcm.code, st.tcm.transport_error, touch_attn());
 +}
@@ -138,22 +152,29 @@ index f2d8d24..85ff7ab 100644
 +	printf("NEGRONI TOUCH: [A] report config rc=%d len=%u bus=%d usable=%d\n", rc,
 +	    st.tcm.config_len, st.tcm.transport_error, (int)touch_config_usable());
 +	touch_dump("A");
-+	if (rc == 0 && touch_config_usable()) {
++	if (rc == 0 && touch_config_usable() && st.use_chip_config) {
 +		printf("NEGRONI TOUCH: using the report config read from the chip\n");
 +	} else {
-+		for (uint32_t i = 0; i < sizeof(ne2215_chip_layout); i++) {
-+			st.tcm.config[i] = ne2215_chip_layout[i];
++		for (uint32_t i = 0; i < ne2215_layout_len; i++) {
++			st.tcm.config[i] = ne2215_layout[i];
 +		}
-+		st.tcm.config_len = sizeof(ne2215_chip_layout);
++		st.tcm.config_len = ne2215_layout_len;
 +		printf("NEGRONI TOUCH: using the built-in NE2215 report layout (%u bytes)\n",
 +		    st.tcm.config_len);
-+	}
+ 	}
+-	printf("NEGRONI TOUCH: drain rc=%d code=%#x hdr %02x %02x %02x %02x bus=%d attn=%d\n",
+-	    rc, st.tcm.code, st.tcm.header[0], st.tcm.header[1], st.tcm.header[2],
+-	    st.tcm.header[3], st.tcm.transport_error, touch_attn());
+-	rc = tcm_get_report_config(&st.tcm, touch_wait_1ms);
+-	printf("NEGRONI TOUCH: report config rc=%d len=%u bus=%d\n",
+-	    rc, st.tcm.config_len, st.tcm.transport_error);
+-	return rc;
 +	touch_drain("B");
 +	return 0;
  }
  
  static void
-@@ -164,21 +253,14 @@ touch_thread(void *arg, wait_result_t result)
+@@ -164,21 +273,14 @@ touch_thread(void *arg, wait_result_t result)
  	    touch_attn(), ti_get_sda(&st.line), ti_get_scl(&st.line));
  
  	if (touch_setup()) {
@@ -181,21 +202,35 @@ index f2d8d24..85ff7ab 100644
  	for (;;) {
  		for (int n = 0; n < 4 && !touch_attn(); n++) {
  			int rc = tcm_read_message(&st.tcm);
-@@ -192,6 +274,13 @@ touch_thread(void *arg, wait_result_t result)
+@@ -192,6 +294,27 @@ touch_thread(void *arg, wait_result_t result)
  				break;
  			}
  			errors = 0;
-+			if (st.log >= 2 && rc == 0 && logged < 30) {
++			if (st.log >= 2 && rc == 0 && logged < 40) {
++				char line[40 * 3 + 1];
++				uint32_t k = 0;
 +				logged++;
-+				printf("NEGRONI TOUCH: msg code=%#x len=%u %02x %02x %02x %02x %02x %02x %02x %02x\n",
-+				    st.tcm.code, st.tcm.payload_len, st.tcm.payload[0], st.tcm.payload[1],
-+				    st.tcm.payload[2], st.tcm.payload[3], st.tcm.payload[4], st.tcm.payload[5],
-+				    st.tcm.payload[6], st.tcm.payload[7]);
++				for (uint32_t j = 0; j < st.tcm.payload_len && j < 40; j++) {
++					static const char hx[] = "0123456789abcdef";
++					line[k++] = hx[st.tcm.payload[j] >> 4];
++					line[k++] = hx[st.tcm.payload[j] & 15];
++					line[k++] = ' ';
++				}
++				line[k] = 0;
++				printf("NEGRONI TOUCH: msg code=%#x len=%u %s\n", st.tcm.code, st.tcm.payload_len, line);
++				if (st.tcm.code == TCM_REPORT_TOUCH && tcm_parse_touch(&st.tcm) == 0) {
++					for (int o = 0; o < TCM_MAX_OBJECTS; o++) {
++						if (st.tcm.obj[o].status) {
++							printf("NEGRONI TOUCH:   obj %d class %u panel %u,%u\n", o,
++							    st.tcm.obj[o].status, st.tcm.obj[o].x, st.tcm.obj[o].y);
++						}
++					}
++				}
 +			}
  			if (rc == 0 && st.tcm.code == TCM_REPORT_TOUCH && tcm_parse_touch(&st.tcm) == 0) {
  				touch_report();
  			}
-@@ -214,6 +303,11 @@ negroni_touch_init(void)
+@@ -214,6 +337,15 @@ negroni_touch_init(void)
  	st.started = true;
  	(void)PE_parse_boot_argn("negronitouch", &enabled, sizeof(enabled));
  	(void)PE_parse_boot_argn("negronitouchlog", &st.log, sizeof(st.log));
@@ -204,6 +239,10 @@ index f2d8d24..85ff7ab 100644
 +	(void)PE_parse_boot_argn("negronitouchframe", &st.tcm.frame_mode, sizeof(st.tcm.frame_mode));
 +	st.slow = 1;
 +	(void)PE_parse_boot_argn("negronitouchslow", &st.slow, sizeof(st.slow));
++	st.prefix = 56;
++	(void)PE_parse_boot_argn("negronitouchprefix", &st.prefix, sizeof(st.prefix));
++	(void)PE_parse_boot_argn("negronitouchchipcfg", &st.use_chip_config, sizeof(st.use_chip_config));
++	touch_build_layout(st.prefix);
  	if (!enabled) {
  		printf("NEGRONI TOUCH: disabled (negronitouch=0)\n");
  		return;

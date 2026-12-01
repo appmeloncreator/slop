@@ -1,13 +1,14 @@
 From: NE2215 port
-Subject: negroni touch: NE2215 report-config bring-up (diagnostics, slow I2C, set config)
+Subject: negroni touch: NE2215 one-transfer TouchComm reads + chip report layout
 
-boot-args: negronitouchframe=<bits> (1 no padding check, 2 any continued code, 4 single re-read),
-negronitouchslow=<n> (I2C delay x n), negronitouchlog=2 (also log the first 30 raw messages).
-touch_setup tries A as configured, B 4x slower I2C, C after an IC reset (logs identify),
-D SET_TOUCH_REPORT_CONFIG with a standard layout, E that layout locally; dumps every reply.
+The NE2215 controller drops the first payload bytes between the 4-byte header read and the
+continued read. Default to TCM_FRAME_ONESHOT (header + payload + padding in one transfer),
+drain queued messages until idle, and fall back to the chip layout seen in the dumps.
+boot-args: negronitouchframe=<bits> (8 one-transfer, 1 no padding check, 2/4 old variants),
+negronitouchslow=<n>, negronitouchlog=2 (log the first 30 raw messages).
 ---
 diff --git a/bsd/dev/negroni_touch.c b/bsd/dev/negroni_touch.c
-index f2d8d24..a3bbdc8 100644
+index f2d8d24..85ff7ab 100644
 --- a/bsd/dev/negroni_touch.c
 +++ b/bsd/dev/negroni_touch.c
 @@ -44,12 +44,13 @@ static struct {
@@ -25,7 +26,7 @@ index f2d8d24..a3bbdc8 100644
  }
  
  static void
-@@ -118,25 +119,145 @@ touch_release_all(void)
+@@ -118,25 +119,113 @@ touch_release_all(void)
  	touch_report();
  }
  
@@ -33,22 +34,26 @@ index f2d8d24..a3bbdc8 100644
 -static int
 -touch_setup(void)
 +/*
-+ * NE2215 fallback touch report config (SET_TOUCH_REPORT_CONFIG 0x26), in the {code, bits} form
-+ * tcm_parse_touch() reads: active count, then per active object index/class/x/y.
-+ * The chip keeps it in RAM only (gone after reset or power loss).
++ * NE2215 controller's own touch report layout, as read back (in pieces) on 2026-11-30:
++ * {18 08, 01, 06 04, 07 04, 08 10, 09 10, 0b 0c, 0c 0c, cb 20, 03, 00}: active count 8 bits, then
++ * per active object index 4, class 4, x 16, y 16, x width 12, y width 12, OEM field 32 bits.
++ * Used when the one-transfer config read does not come back clean.
 + */
-+static const uint8_t ne2215_report_config[] = {
++static const uint8_t ne2215_chip_layout[] = {
 +	TCM_TOUCH_NUM_OF_ACTIVE_OBJECTS, 8,
 +	TCM_TOUCH_FOREACH_ACTIVE_OBJECT,
 +	TCM_TOUCH_OBJECT_N_INDEX, 4,
 +	TCM_TOUCH_OBJECT_N_CLASSIFICATION, 4,
 +	TCM_TOUCH_OBJECT_N_X_POSITION, 16,
 +	TCM_TOUCH_OBJECT_N_Y_POSITION, 16,
++	0x0b, 12,
++	0x0c, 12,
++	0xcb, 32,
 +	TCM_TOUCH_FOREACH_END,
 +	TCM_TOUCH_END,
 +};
 +
-+/* The last continued read in full, 32 bytes per line. */
++/* The last read in full, 32 bytes per line. */
 +static void
 +touch_dump(const char *tag)
 +{
@@ -74,113 +79,81 @@ index f2d8d24..a3bbdc8 100644
 +	}
 +}
 +
++/* A config is usable when it is the chip's known layout or at least starts like a touch layout. */
 +static bool
 +touch_config_usable(void)
-+{
-+	for (uint32_t i = 0; i < st.tcm.config_len; i++) {
-+		if (st.tcm.config[i] != 0) {
-+			return true;
+ {
+-	int rc = 1;
++	if (st.tcm.config_len < 6) {
++		return false;
++	}
++	for (uint32_t i = 0; i < st.tcm.config_len && i < 4; i++) {
++		if (st.tcm.config[i] == 0) {
++			return false;
 +		}
 +	}
-+	return false;
++	return true;
 +}
-+
+ 
+-	for (int i = 0; i < 50 && !touch_attn(); i++) {
++/* Read and drop queued messages until the controller says idle (ATTN is not trusted here). */
 +static void
 +touch_drain(const char *tag)
- {
- 	int rc = 1;
- 
- 	for (int i = 0; i < 50 && !touch_attn(); i++) {
++{
++	int rc = 0, n = 0;
++
++	for (; n < 50; n++) {
  		rc = tcm_read_message(&st.tcm);
-+		if (rc == 0 && st.tcm.code == TCM_REPORT_IDENTIFY) {
-+			printf("NEGRONI TOUCH: [%s] identify report, %u bytes\n", tag, st.tcm.payload_len);
-+			touch_dump(tag);
-+		}
- 		if (rc < 0) {
+-		if (rc < 0) {
++		if (rc != 0) {
  			break;
  		}
++		printf("NEGRONI TOUCH: [%s] queued message code=%#x len=%u\n", tag, st.tcm.code,
++		    st.tcm.payload_len);
++		if (st.tcm.code == TCM_REPORT_IDENTIFY) {
++			touch_dump(tag);
++		}
  	}
 -	printf("NEGRONI TOUCH: drain rc=%d code=%#x hdr %02x %02x %02x %02x bus=%d attn=%d\n",
 -	    rc, st.tcm.code, st.tcm.header[0], st.tcm.header[1], st.tcm.header[2],
-+	printf("NEGRONI TOUCH: [%s] drain rc=%d code=%#x hdr %02x %02x %02x %02x bus=%d attn=%d\n",
-+	    tag, rc, st.tcm.code, st.tcm.header[0], st.tcm.header[1], st.tcm.header[2],
- 	    st.tcm.header[3], st.tcm.transport_error, touch_attn());
+-	    st.tcm.header[3], st.tcm.transport_error, touch_attn());
 -	rc = tcm_get_report_config(&st.tcm, touch_wait_1ms);
 -	printf("NEGRONI TOUCH: report config rc=%d len=%u bus=%d\n",
 -	    rc, st.tcm.config_len, st.tcm.transport_error);
 -	return rc;
-+}
-+
-+static int
-+touch_try_config(const char *tag)
-+{
-+	st.tcm.config_len = 0;
-+	int rc = tcm_get_report_config(&st.tcm, touch_wait_1ms);
-+	printf("NEGRONI TOUCH: [%s] report config rc=%d len=%u bus=%d usable=%d\n", tag, rc,
-+	    st.tcm.config_len, st.tcm.transport_error, (int)touch_config_usable());
-+	touch_dump(tag);
-+	return (rc == 0 && touch_config_usable()) ? 0 : -1;
-+}
-+
-+static void
-+touch_reset_ic(void)
-+{
-+	volatile uint32_t *rst = (volatile uint32_t *)(st.pins + TOUCH_PIN(NT_PIN_RESET) + 4);
-+	*rst = 0;
-+	IOSleep(10);
-+	*rst = TLMM_OUT;
-+	IOSleep(200);
++	printf("NEGRONI TOUCH: [%s] drained %d message(s), last rc=%d code=%#x bus=%d attn=%d\n",
++	    tag, n, rc, st.tcm.code, st.tcm.transport_error, touch_attn());
 +}
 +
 +/*
-+ * NE2215 bring-up: try the report config several ways in one boot and log everything.
-+ * A: as configured; B: 4x slower I2C; C: after an IC reset (logs the identify report);
-+ * D: write a standard report config and read it back; E: use that config locally.
++ * NE2215 bring-up: one-transfer reads (TCM_FRAME_ONESHOT), drain the queue, read the report config;
++ * if it is not clean, use the chip's own layout.
 + */
 +static int
 +touch_setup(void)
 +{
-+	unsigned slow0 = st.slow ? st.slow : 1u;
-+	uint32_t mode0 = st.tcm.frame_mode;
-+
 +	touch_drain("A");
-+	if (touch_try_config("A") == 0) {
-+		return 0;
-+	}
-+	st.slow = slow0 * 4u;
-+	touch_drain("B");
-+	if (touch_try_config("B") == 0) {
-+		return 0;
-+	}
-+	touch_reset_ic();
-+	touch_drain("C");
-+	if (touch_try_config("C") == 0) {
-+		return 0;
-+	}
-+	int rc = tcm_command(&st.tcm, TCM_CMD_SET_TOUCH_REPORT_CONFIG, ne2215_report_config,
-+	    sizeof(ne2215_report_config), touch_wait_1ms, 200);
-+	printf("NEGRONI TOUCH: [D] set report config rc=%d code=%#x bus=%d\n", rc, st.tcm.code,
-+	    st.tcm.transport_error);
-+	if (touch_try_config("D") == 0) {
-+		return 0;
-+	}
-+	st.tcm.frame_mode = mode0 | TCM_FRAME_NO_PAD;
-+	if (touch_try_config("D2") == 0) {
-+		return 0;
-+	}
-+	if (rc == 0) {
-+		for (uint32_t i = 0; i < sizeof(ne2215_report_config); i++) {
-+			st.tcm.config[i] = ne2215_report_config[i];
++	st.tcm.config_len = 0;
++	int rc = tcm_get_report_config(&st.tcm, touch_wait_1ms);
++	printf("NEGRONI TOUCH: [A] report config rc=%d len=%u bus=%d usable=%d\n", rc,
++	    st.tcm.config_len, st.tcm.transport_error, (int)touch_config_usable());
++	touch_dump("A");
++	if (rc == 0 && touch_config_usable()) {
++		printf("NEGRONI TOUCH: using the report config read from the chip\n");
++	} else {
++		for (uint32_t i = 0; i < sizeof(ne2215_chip_layout); i++) {
++			st.tcm.config[i] = ne2215_chip_layout[i];
 +		}
-+		st.tcm.config_len = sizeof(ne2215_report_config);
-+		printf("NEGRONI TOUCH: [E] chip accepted the config; using it locally\n");
-+		return 0;
++		st.tcm.config_len = sizeof(ne2215_chip_layout);
++		printf("NEGRONI TOUCH: using the built-in NE2215 report layout (%u bytes)\n",
++		    st.tcm.config_len);
 +	}
-+	return -1;
++	touch_drain("B");
++	return 0;
  }
  
  static void
-@@ -164,21 +285,14 @@ touch_thread(void *arg, wait_result_t result)
+@@ -164,21 +253,14 @@ touch_thread(void *arg, wait_result_t result)
  	    touch_attn(), ti_get_sda(&st.line), ti_get_scl(&st.line));
  
  	if (touch_setup()) {
@@ -208,7 +181,7 @@ index f2d8d24..a3bbdc8 100644
  	for (;;) {
  		for (int n = 0; n < 4 && !touch_attn(); n++) {
  			int rc = tcm_read_message(&st.tcm);
-@@ -192,6 +306,13 @@ touch_thread(void *arg, wait_result_t result)
+@@ -192,6 +274,13 @@ touch_thread(void *arg, wait_result_t result)
  				break;
  			}
  			errors = 0;
@@ -222,11 +195,12 @@ index f2d8d24..a3bbdc8 100644
  			if (rc == 0 && st.tcm.code == TCM_REPORT_TOUCH && tcm_parse_touch(&st.tcm) == 0) {
  				touch_report();
  			}
-@@ -214,6 +335,10 @@ negroni_touch_init(void)
+@@ -214,6 +303,11 @@ negroni_touch_init(void)
  	st.started = true;
  	(void)PE_parse_boot_argn("negronitouch", &enabled, sizeof(enabled));
  	(void)PE_parse_boot_argn("negronitouchlog", &st.log, sizeof(st.log));
 +	/* NE2215 bring-up: TCM framing variant bits (syna_tcm.h TCM_FRAME_*) and I2C slow-down */
++	st.tcm.frame_mode = TCM_FRAME_ONESHOT;
 +	(void)PE_parse_boot_argn("negronitouchframe", &st.tcm.frame_mode, sizeof(st.tcm.frame_mode));
 +	st.slow = 1;
 +	(void)PE_parse_boot_argn("negronitouchslow", &st.slow, sizeof(st.slow));
@@ -236,10 +210,10 @@ index f2d8d24..a3bbdc8 100644
 diff --git a/bsd/dev/negroni_touch/syna_tcm.h b/bsd/dev/negroni_touch/syna_tcm.h
 old mode 100755
 new mode 100644
-index 27ca6a3..945d984
+index 27ca6a3..2aac4dc
 --- a/bsd/dev/negroni_touch/syna_tcm.h
 +++ b/bsd/dev/negroni_touch/syna_tcm.h
-@@ -71,8 +71,22 @@ struct tcm {
+@@ -71,8 +71,72 @@ struct tcm {
  	uint8_t header[4];	/* last wire header, for diagnostics */
  	int transport_error;	/* preserve the bus driver's failure code */
  	struct tcm_object obj[TCM_MAX_OBJECTS];
@@ -258,11 +232,61 @@ index 27ca6a3..945d984
 +#define TCM_FRAME_NO_PAD	0x1	/* do not require the 0x5A padding byte */
 +#define TCM_FRAME_ANY_CONT	0x2	/* do not require 0x03 after the marker */
 +#define TCM_FRAME_SINGLE	0x4	/* re-read the whole message: {A5, code, len, payload, 5A} */
++#define TCM_FRAME_ONESHOT	0x8	/* read header + payload + padding in ONE transfer */
++
++/* ONESHOT transfer size: header 4 + payload + padding 1 (fits a 128-byte config or 10 objects) */
++#define TCM_ONESHOT_LEN		(4u + 128u + 1u)
++
++/*
++ * NE2215: this controller prefetches a few bytes when a read starts and drops them at STOP, so
++ * the header-then-continued-read sequence loses the first payload bytes. Read the whole message
++ * in a single transfer instead: {A5, code, len_lo, len_hi, payload[len], 5A, filler...}.
++ */
++static inline int tcm_read_oneshot(struct tcm *t)
++{
++	uint8_t *hdr = t->header;
++	uint8_t *buf = t->raw;
++	uint32_t total = TCM_ONESHOT_LEN, len;
++
++	t->code = 0;
++	t->payload_len = 0;
++	t->frame_fail = 0;
++	for (uint32_t i = 0; i < total; i++)
++		buf[i] = 0;
++	t->transport_error = t->io.read(t->io.ctx, buf, total);
++	t->raw_len = total;
++	for (uint32_t i = 0; i < 4; i++)
++		hdr[i] = buf[i];
++	for (uint32_t i = 0; i < 8; i++)
++		t->raw_head[i] = buf[i];
++	for (uint32_t i = 0; i < 4; i++)
++		t->raw_tail[i] = buf[total - 4 + i];
++	if (t->transport_error)
++		return -1;
++	if (buf[0] != TCM_MARKER)
++		return 1;
++	t->code = buf[1];
++	if (t->code == TCM_STATUS_IDLE || t->code == TCM_STATUS_BUSY)
++		return 1;
++	len = buf[2] | ((uint32_t)buf[3] << 8);
++	if (len + 5u > total) {
++		t->frame_fail = 5;	/* longer than one transfer */
++		return -2;
++	}
++	if (!(t->frame_mode & TCM_FRAME_NO_PAD) && len && buf[4 + len] != TCM_PADDING) {
++		t->frame_fail = 3;
++		return -3;
++	}
++	for (uint32_t i = 0; i < len; i++)
++		t->payload[i] = buf[4 + i];
++	t->payload_len = len;
++	return 0;
++}
 +
  /*
   * Read one message. 0: message in t->code / t->payload; 1: nothing pending
   * (no marker, the controller has no data); <0: transport or framing error.
-@@ -80,7 +94,7 @@ struct tcm {
+@@ -80,9 +144,11 @@ struct tcm {
  static inline int tcm_read_message(struct tcm *t)
  {
  	uint8_t *hdr = t->header;
@@ -270,8 +294,12 @@ index 27ca6a3..945d984
 +	uint8_t buf[TCM_MAX_PAYLOAD + 8];
  	uint32_t len;
  
++	if (t->frame_mode & TCM_FRAME_ONESHOT)
++		return tcm_read_oneshot(t);
  	t->code = 0;
-@@ -104,13 +118,43 @@ static inline int tcm_read_message(struct tcm *t)
+ 	t->payload_len = 0;
+ 	for (uint32_t i = 0; i < 4; i++)
+@@ -104,13 +170,43 @@ static inline int tcm_read_message(struct tcm *t)
  		return 0;
  	if (len > TCM_MAX_PAYLOAD)
  		return -2;
@@ -306,11 +334,11 @@ index 27ca6a3..945d984
 +		}
 +	} else if (!(t->frame_mode & TCM_FRAME_ANY_CONT) && buf[1] != TCM_STATUS_CONTINUED_READ) {
 +		t->frame_fail = 2;
- 		return -3;
++		return -3;
 +	}
 +	if (!(t->frame_mode & TCM_FRAME_NO_PAD) && buf[total - 1] != TCM_PADDING) {
 +		t->frame_fail = 3;
-+		return -3;
+ 		return -3;
 +	}
  	for (uint32_t i = 0; i < len; i++)
 -		t->payload[i] = buf[2 + i];

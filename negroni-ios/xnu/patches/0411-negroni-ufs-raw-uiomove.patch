@@ -1,0 +1,112 @@
+From: NE2215 port
+Subject: negroni ufs: raw device reads/writes through a kernel buffer (no physio)
+
+physio gave negroni_ufs_strategy a B_PHYS buf mapped at the caller's user address; its memcpy from the bounce
+buffer stored to user memory from EL1 and PAN-faulted (dd if=/dev/rufsroot0 from iOS panicked, esr 0x9600004f).
+rufsroot0 read/write now copy through a kalloc buffer with uiomove; any offset and length.
+---
+diff --git a/bsd/dev/negroni_ufs.c b/bsd/dev/negroni_ufs.c
+index 9b0724d..62e2e20 100644
+--- a/bsd/dev/negroni_ufs.c
++++ b/bsd/dev/negroni_ufs.c
+@@ -667,19 +667,93 @@ negroni_ufs_psize(__unused dev_t dev)
+ 	return su.ready ? (int)MIN(su.nblocks * UFS_BLOCK / su.secsize, INT_MAX) : -1;
+ }
+ 
++/*
++ * The character device (rufsroot0): through a kernel buffer and uiomove, not physio.
++ * physio hands negroni_ufs_strategy a B_PHYS buf whose buf_map address is the caller's
++ * user address; the strategy's memcpy from the bounce buffer then stores to user memory
++ * from EL1 and PAN faults (2026-12-01: `dd if=/dev/rufsroot0` from iOS, esr 0x9600004f,
++ * far = the dd buffer). Any offset and length; partial blocks of a write are merged.
++ */
++#define NEGRONI_RAW_CHUNK       (64u * UFS_BLOCK)
++
+ static int
+-negroni_ufs_read(dev_t dev, struct uio *uio, __unused int ioflag)
++negroni_ufs_raw(struct uio *uio, bool rd)
+ {
+-	return physio(negroni_ufs_strategy, NULL, dev, B_READ, minphys, uio, (int)su.secsize);
++	uint64_t part_bytes = su.nblocks * UFS_BLOCK;
++	uint8_t *buf;
++	int error = 0;
++
++	if (!su.ready) {
++		return ENXIO;
++	}
++	if (!rd && !su.writable) {
++		return EROFS;
++	}
++	buf = kalloc_data(NEGRONI_RAW_CHUNK, Z_WAITOK);
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++	while (uio_resid(uio) > 0 && !error) {
++		off_t off = uio_offset(uio);
++		if (off < 0) {
++			error = EINVAL;
++			break;
++		}
++		if ((uint64_t)off >= part_bytes) {
++			break;                                  /* end of the partition: EOF / short write */
++		}
++		uint64_t lba = (uint64_t)off / UFS_BLOCK;
++		uint32_t skip = (uint32_t)((uint64_t)off % UFS_BLOCK);
++		uint64_t left = part_bytes - (uint64_t)off;
++		uint32_t want = (uint32_t)MIN(MIN((uint64_t)uio_resid(uio), left), (uint64_t)(NEGRONI_RAW_CHUNK - skip));
++		uint32_t blocks = (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
++		const void *bounce = (const void *)(su.dma + DMA_BOUNCE);
++
++		if (rd) {
++			lck_mtx_lock(&negroni_ufs_lock);
++			error = ufs_read_blocks(su.first_block + lba, blocks);
++			if (!error) {
++				memcpy(buf, bounce, (size_t)blocks * UFS_BLOCK);
++			}
++			lck_mtx_unlock(&negroni_ufs_lock);
++			if (!error) {
++				error = uiomove((const char *)buf + skip, (int)want, uio);
++			}
++		} else {
++			bool partial = skip != 0 || ((skip + want) % UFS_BLOCK) != 0;
++			if (partial) {
++				lck_mtx_lock(&negroni_ufs_lock);
++				error = ufs_read_blocks(su.first_block + lba, blocks);
++				if (!error) {
++					memcpy(buf, bounce, (size_t)blocks * UFS_BLOCK);
++				}
++				lck_mtx_unlock(&negroni_ufs_lock);
++			}
++			if (!error) {
++				error = uiomove((char *)buf + skip, (int)want, uio);
++			}
++			if (!error) {
++				lck_mtx_lock(&negroni_ufs_lock);
++				memcpy((void *)(uintptr_t)bounce, buf, (size_t)blocks * UFS_BLOCK);
++				error = ufs_write_blocks(su.first_block + lba, blocks);
++				lck_mtx_unlock(&negroni_ufs_lock);
++			}
++		}
++	}
++	kfree_data(buf, NEGRONI_RAW_CHUNK);
++	return error;
+ }
+ 
+ static int
+-negroni_ufs_write(dev_t dev, struct uio *uio, __unused int ioflag)
++negroni_ufs_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ {
+-	if (!su.writable) {
+-		return EROFS;
+-	}
+-	return physio(negroni_ufs_strategy, NULL, dev, B_WRITE, minphys, uio, (int)su.secsize);
++	return negroni_ufs_raw(uio, true);
++}
++
++static int
++negroni_ufs_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	return negroni_ufs_raw(uio, false);
+ }
+ 
+ static const struct bdevsw negroni_ufs_bdevsw = {

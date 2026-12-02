@@ -1,0 +1,120 @@
+diff --git a/userland/metal/plugin/NegroniMetal.mm b/userland/metal/plugin/NegroniMetal.mm
+index b688fe4..435d73f 100644
+--- a/userland/metal/plugin/NegroniMetal.mm
++++ b/userland/metal/plugin/NegroniMetal.mm
+@@ -41,6 +41,7 @@
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
+ #import <objc/runtime.h>
++#import <objc/message.h>
+ #include <IOKit/IOKitLib.h>
+ #include <dlfcn.h>
+ #include <mach-o/loader.h>
+@@ -612,6 +613,71 @@ static void first_completion_watch(const char *path, double t_open)
+ }
+ 
+ /* KEY=VALUE lines of NMTL_DIR/env into this process before the device opens (TU_DEBUG, MESA_*, METAL2VULKAN_*). */
++/*
++ * NE2215 (2026-12-02): the base class's limits table. -[_MTLDevice limits] is `add x0, x0, #8; ret` (Metal 20H392): a
++ * struct inside the device that Apple's -[_MTLDevice initLimits] fills from -featureProfile. The frontend (ios-flame
++ * NativeBridgeMetalFrontend.mm) makes initLimits a no-op, so the table stays all zero, and frameworks that read it
++ * directly get zero limits: PhotosUICore's -[PXGMetalTextureConverter createTextureFromCGImage:transform:options:] reads
++ * the largest texture size at limits+0x84/+0x88 and redraws images into 0x0 (PXGCreateContext aborts,
++ * !PXPixelSizeAreaIsZero: Photos crashed in a loop). Here Apple's own initLimits (the _MTLDevice implementation, not the
++ * frontend's) runs once with -featureProfile answering NEGRONIMETAL_LIMITS_PROFILE (default 5: Apple's A11 driver, the
++ * iPhone X GPU this userland was built for; HackiOS redwoodmetal.m swept 0, 1 and 4-9 as accepted, 2, 3 and 10-12 abort
++ * in Apple's asserts). The frontend's own answers (installAnswers, supportsFamily:) are methods and stay as they are;
++ * only the table is filled. The largest 2D texture is then set to the A730's 16384 (VkPhysicalDeviceLimits
++ * maxImageDimension2D, metal2vulkan private_properties.rs) when it is below that. NEGRONIMETAL_LIMITS_PROFILE=off: as
++ * before (all zero).
++ */
++#define NMTL_LIMITS_TEXTURE_2D 0x84 /* PhotosUICore: ldp s8, s9, [limits, #0x84] = max 2D width, height */
++static void nmtl_fill_limits(id device)
++{
++	const char *pv = getenv("NEGRONIMETAL_LIMITS_PROFILE");
++	if (pv && !strcmp(pv, "off")) {
++		nlog("limits: off (NEGRONIMETAL_LIMITS_PROFILE=off): the base class's table stays zero");
++		return;
++	}
++	const long profile = pv && *pv ? strtol(pv, NULL, 0) : 5;
++	Class base = objc_getClass("_MTLDevice");
++	SEL s_init = sel_registerName("initLimits"), s_prof = sel_registerName("featureProfile"), s_lim = sel_registerName("limits");
++	Method apple = base ? class_getInstanceMethod(base, s_init) : NULL;
++	if (!apple || ![device respondsToSelector:s_lim]) {
++		nlog("limits: no _MTLDevice initLimits/limits on this Metal: table left as is");
++		return;
++	}
++	uint8_t *table = ((uint8_t * (*)(id, SEL)) objc_msgSend)(device, s_lim);
++	if (!table) {
++		nlog("limits: -limits returned NULL");
++		return;
++	}
++	uint32_t *tex = (uint32_t *)(table + NMTL_LIMITS_TEXTURE_2D);
++	const uint32_t w0 = tex[0], h0 = tex[1];
++	if (profile == 2 || profile == 3 || profile < 0 || profile > 9) {
++		nlog("limits: profile %ld is one Apple's initLimits aborts on (HackiOS sweep): not run", profile);
++	} else {
++		Class cls = object_getClass(device);
++		Method own = class_getInstanceMethod(cls, s_prof);
++		IMP old = own ? method_getImplementation(own) : NULL;
++		const char *types = own ? method_getTypeEncoding(own) : "Q16@0:8";
++		IMP tmp = imp_implementationWithBlock(^NSUInteger(id me) {
++			(void)me;
++			return (NSUInteger)profile;
++		});
++		class_replaceMethod(cls, s_prof, tmp, types);
++		@try {
++			((void (*)(id, SEL))method_getImplementation(apple))(device, s_init);
++		} @catch (NSException *e) {
++			nlog("limits: Apple's initLimits threw %s: %s", e.name.UTF8String, e.reason.UTF8String);
++		}
++		if (old)
++			class_replaceMethod(cls, s_prof, old, types);
++	}
++	if (tex[0] < 16384 || tex[1] < 16384) {
++		tex[0] = tex[0] < 16384 ? 16384 : tex[0];
++		tex[1] = tex[1] < 16384 ? 16384 : tex[1];
++	}
++	nlog("limits: base class table filled by Apple's initLimits (profile %ld); max 2D texture %ux%u (was %ux%u)", profile,
++	     tex[0], tex[1], w0, h0);
++}
++
+ static void load_env(void)
+ {
+ 	static bool done; /* called before the memory rule and again before deadman_arm: read once */
+@@ -1068,15 +1134,23 @@ static void watchdog_start(void)
+ 				return nl >= tl && strcmp(name + nl - tl, tail) == 0;
+ 			};
+ 			const bool poster = ends("Poster") || ends("PosterExtension") || ends("PosterProvider");
+-			const BOOL xr10 = (xr && *xr && strcmp(xr, "auto") != 0) ? (strtol(xr, NULL, 0) != 0) : poster;
++			/*
++			 * NE2215 (2026-12-02): auto = YES everywhere but backboardd (ios-flame SweetMetal2.mm's rule). Only backboardd's
++			 * answer picks the display framebuffer (8-bit here); any other process that sets an XR format on a CAMetalLayer
++			 * whatever the answer throws CAMetalLayerInvalid "unsupported extended range format" with NO: AegirPoster before,
++			 * and Notes' PencilKit canvas when drawing (MobileNotes, 2026-12-02). RB_COLOR_MODE=fixed keeps RenderBox at 8-bit.
++			 */
++			const bool backboardd = strcmp(name, "backboardd") == 0;
++			(void)poster;
++			const BOOL xr10 = (xr && *xr && strcmp(xr, "auto") != 0) ? (strtol(xr, NULL, 0) != 0) : !backboardd;
+ 			class_replaceMethod(object_getClass(device), sel_registerName("supportsExtendedXR10Formats"),
+ 					    imp_implementationWithBlock(^BOOL(id me) {
+ 						    (void)me;
+ 						    return xr10;
+ 					    }),
+ 					    "B16@0:8");
+-			nlog("supportsExtendedXR10Formats = %d (NegroniMetal A730 answer, NEGRONIMETAL_XR10=%s: YES only in poster "
+-			     "extensions by default; RB_COLOR_MODE=%s)",
++			nlog("supportsExtendedXR10Formats = %d (NegroniMetal A730 answer, NEGRONIMETAL_XR10=%s: YES everywhere but "
++			     "backboardd by default; RB_COLOR_MODE=%s)",
+ 			     (int)xr10, xr && *xr ? xr : "auto", getenv("RB_COLOR_MODE") ?: "(unset)");
+ 			/*
+ 			 * MetalPerformanceShaders (MPSCore, 20H392 selector references [V ipsw dyld macho --objc-refs]) asks the device these
+@@ -1105,6 +1179,8 @@ static void watchdog_start(void)
+ 			if (added[0])
+ 				nlog("MPS feature flags = NO (NegroniMetal A730 answer):%s", added);
+ 		}
++		if (device)
++			nmtl_fill_limits(device);
+ 		Dl_info self_info = { 0 };
+ 		dladdr((void *)sm2_logs, &self_info);
+ 		nlog("image base %p (atos -o NegroniMetal.dSYM -l BASE ADDR)", self_info.dli_fbase);

@@ -1,0 +1,70 @@
+From: NE2215 port
+Subject: negroni adreno: warm boots wait 1000 ms for HFI, hang recovery retries once
+
+A hang recovery after an SMMU fault on display-on (2026-12-01) reset the GPU, but the restarted GMU did
+not answer CORE_FW_START within the 100 ms runtime HFI timeout (0298), so the GPU stayed stopped for
+the boot: every Metal client saw DeviceLost and backboardd drew on the CPU (glitches, freezes).
+Every HFI message of a warm boot (slumber wake 0285/0384, recovery 0287) now waits up to 1000 ms like
+the boot ladder, and a failed recovery resets and warm-boots once more (as pm_wake does) before the
+GPU is given up. On top of iOSPlus10 0200-0402 and 0410-0411.
+---
+diff --git a/bsd/dev/negroni_adreno.c b/bsd/dev/negroni_adreno.c
+index 7c58b2f..ac4ab83 100644
+--- a/bsd/dev/negroni_adreno.c
++++ b/bsd/dev/negroni_adreno.c
+@@ -180,6 +180,7 @@ static uint32_t pm_ifpc_arg = 1;        /* negronigpu_ifpc (default 1): ask the
+ static uint32_t pm_slumber_arg = 1;     /* negronigpu_slumber (default 1): slumber when IFPC is not on */
+ static bool pm_ifpc_ok;                 /* FEATURE_CTRL IFPC acked: step 20 gives the CP its power-up list */
+ static bool pm_rewaking;                /* steps 14-21 run for a slumber wake */
++static bool hfi_long;                   /* 0412: a warm boot (wake or recovery) runs: HFI waits 1000 ms, not k_hfi_ms */
+ static bool rec_active;                 /* patch 0287: steps 14-21 run for a hang recovery (step 17 asks for IFPC again) */
+ 
+ /*
+@@ -1442,9 +1443,9 @@ hfi_send(const char *what, uint32_t id, uint32_t *msg, uint32_t bytes)
+ 	wr(gmu + GMU_REG(GMU_HOST2GMU_INTR_SET), 1);
+ 	for (int tries = 0; tries < 3; tries++) {
+ 		/* 0298: KGSL's 100 ms (HFI_RSP_TIMEOUT) once the GPU runs; the boot ladder keeps its 1000 ms */
+-		if (!wait_for(gmu + GMU_REG(GMU_GMU2HOST_INTR_INFO), 1, 1, hfi_runtime ? k_hfi_ms : 1000)) {
++		if (!wait_for(gmu + GMU_REG(GMU_GMU2HOST_INTR_INFO), 1, 1, (hfi_runtime && !hfi_long) ? k_hfi_ms : 1000)) {
+ 			printf("NEGRONI ADRENO: 17 stop: no HFI response to %s in %u ms (INTR_INFO %#x)\n", what,
+-			    hfi_runtime ? k_hfi_ms : 1000, rd(gmu + GMU_REG(GMU_GMU2HOST_INTR_INFO)));
++			    (hfi_runtime && !hfi_long) ? k_hfi_ms : 1000, rd(gmu + GMU_REG(GMU_GMU2HOST_INTR_INFO)));
+ 			return false;
+ 		}
+ 		wr(gmu + GMU_REG(GMU_GMU2HOST_INTR_CLR), 1);
+@@ -3314,6 +3315,12 @@ gpu_warm_boot(bool loud, bool *rsc_awake)
+ 	}
+ 	pause_ms = 0;
+ 	pm_rewaking = true;
++	/*
++	 * 0412: a GMU just released from reset can take longer than KGSL's 100 ms runtime HFI timeout to
++	 * answer CORE_FW_START (2026-12-01: recovery 1 after an SMMU fault on display-on failed there, and the
++	 * GPU stayed stopped for the boot). The boot ladder's 1000 ms for every HFI message of a warm boot.
++	 */
++	hfi_long = true;
+ 	gpu_irq_disarm();               /* 0384: no handler reads GX while the GMU and the core start again */
+ 	/*
+ 	 * 0298: KGSL gen7_gmu_boot flushes the SMMU TLB before each boot because CX may not have gone down
+@@ -3348,6 +3355,7 @@ gpu_warm_boot(bool loud, bool *rsc_awake)
+ 		gpu_irq_arm();          /* 0384: KGSL adreno_irqctrl(1) at the end of each GPU boot; OOB GPU_SET is held here */
+ 	}
+ 	pm_rewaking = false;
++	hfi_long = false;
+ 	pause_ms = pause;
+ 	adreno_quiet_thread = NULL;
+ 	*rsc_awake = rsc;
+@@ -4296,6 +4304,14 @@ negroni_gpu_recover(const char *why)
+ 	bool rsc;
+ 	rec_active = true;
+ 	bool ok = gpu_warm_boot(n <= 2, &rsc);  /* the first two recoveries log every step */
++	if (!ok) {
++		/* 0412: as pm_wake (0384): from the reset state once more before the GPU is given up for the boot */
++		printf("NEGRONI GPU RECOVERY: %u: warm boot failed after %u us (RSC %s, GX GDSC %#x, FW_INIT_RESULT %#x): reset and "
++		    "one more try\n", n, pm_us_since(now), rsc ? "awake" : "NOT AWAKE", rd(gpucc + GPUCC_GX_GDSCR),
++		    rd(gmu + GMU_REG(GMU_CM3_FW_INIT_RESULT)));
++		rec_reset(n, rec_arg >= 2);
++		ok = gpu_warm_boot(true, &rsc);
++	}
+ 	rec_active = false;
+ 	uint32_t us = pm_us_since(now);
+ 	if (!ok) {

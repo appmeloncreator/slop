@@ -21,6 +21,12 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 180
     steps:
+      # this repository's NE2215 userland patches (negroni-ios/userland/metal-patches/*.patch, applied in name order)
+      - uses: actions/checkout@v4
+        with:
+          path: self
+          sparse-checkout: negroni-ios/userland
+
       - name: iOSPlus10 + GPU submodules
         run: |
           set -eu
@@ -29,6 +35,16 @@ jobs:
           git -C ip10 submodule update --init external/ios-flame external/metal2vulkan external/hackios-xnu-userland
           git -C ip10 submodule status
           echo "R=$PWD/ip10" >> "$GITHUB_ENV"
+
+      - name: NE2215 userland patches
+        run: |
+          set -eu
+          for p in self/negroni-ios/userland/metal-patches/*.patch; do
+            [ -f "$p" ] || continue
+            echo "applying $p"
+            git -C ip10 apply --verbose "$PWD/$p"
+          done
+          git -C ip10 status --short
 
       - name: Tools
         run: |
